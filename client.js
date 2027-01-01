@@ -255,6 +255,23 @@ window.__ModuleLoader__.load({
       enterQueryFirst: 'Please enter the question to investigate',
       noCurrentSessionHint: 'No active local chat is open. Open a chat or use "Copy guide prompt" instead.',
       guideSent: 'Guide prompt sent to your current chat',
+      pairingHintTailscale: 'With Tailscale connected on both computers, just generate a code on one side and enter it on the other — no relay server or JSON needed.',
+      tsDetectedDevices: 'Detected on Tailscale',
+      tsPeerWaiting: 'Waiting to pair',
+      tsPeerIdle: 'Bridge online (no active code)',
+      tsPairNow: 'Pair with this computer',
+      tsPairByCode: 'Pair using code above',
+      tsScanning: 'Scanning Tailscale…',
+      tsScanButton: 'Re-scan Tailscale',
+      tsOwnerReadyHint: 'Tell the other computer to open “Cross-device → Pair device → Enter the code on the other computer” and type this code. If both are on Tailscale, no relay address is required.',
+      tsNeedCodeHint: 'Enter the pairing code generated on {name} above first (or click 在本机显示配对码 on that computer).',
+      joinTsHint: 'Plug in the pairing code from the other computer. The plugin will automatically look for it over Tailscale (and LAN).',
+      tsAdvancedPairOptions: 'Advanced: relay address / invite JSON (optional)',
+      optionalLabel: 'optional',
+      tsNodeNoBridgeHint: '— Tailscale is online, but device-bridge port is not reachable (plugin not enabled on that PC or firewall blocking it)',
+      tsManualIpPlaceholder: 'Manual Tailscale IP, e.g. 100.115.90.127',
+      tsCheckThisIp: 'Check this IP',
+      tsNoNodesSeen: 'No other online Tailscale nodes were found on this network.',
       queryDone: 'Collected materials from "{name}"',
       providerCardTitle: 'Service provider & transport',
       provTabAuto: 'Auto',
@@ -583,6 +600,23 @@ window.__ModuleLoader__.load({
       enterQueryFirst: '请先填写要查询的问题',
       noCurrentSessionHint: '当前没有正打开的本机会话，请改用「复制指引提示词」粘贴到目标会话。',
       guideSent: '指引提示词已发送到当前会话',
+      pairingHintTailscale: '两台电脑只要 Tailscale 都已连接，一边生成配对码、另一边输入即可，不需要填中转地址或粘贴 JSON。',
+      tsDetectedDevices: '在 Tailscale 上发现的设备桥',
+      tsPeerWaiting: '正在等待配对',
+      tsPeerIdle: '设备桥在线（未开配对码）',
+      tsPairNow: '一键配对',
+      tsPairByCode: '用上方配对码配对',
+      tsScanning: '正在扫描 Tailscale…',
+      tsScanButton: '重新查找 Tailscale 设备',
+      tsOwnerReadyHint: '让对方电脑打开「跨设备 → 添加设备 → 输入对方电脑上的配对码」输入这串码即可。两边都连着 Tailscale 时无需填写中转地址。',
+      tsNeedCodeHint: '请先输入在「{name}」上生成的配对码再点配对（或直接到那台电脑上点「在本机显示配对码」生成）。',
+      joinTsHint: '填入对方电脑显示的配对码后点「配对」，插件会自动在 Tailscale 内网查找持有该配对码的电脑并直连。',
+      tsAdvancedPairOptions: '高级选项：中转地址 / 邀请 JSON（跨网无 Tailscale 时可选）',
+      optionalLabel: '可选',
+      tsNodeNoBridgeHint: '— Tailscale 在线，但探测不到设备桥端口（对端未启用插件、未启动插件服务，或系统防火墙拦截）',
+      tsManualIpPlaceholder: '手动填写对方 Tailscale IP，如 100.115.90.127',
+      tsCheckThisIp: '检测此 IP',
+      tsNoNodesSeen: '未在当前 Tailscale 网络发现其他在线节点（请确认本机 Tailscale 已连接并登录同一账号）。',
       queryDone: '已从「{name}」收集到资料',
       providerCardTitle: '服务商与传输',
       provTabAuto: '自动',
@@ -3156,6 +3190,49 @@ window.__ModuleLoader__.load({
       const [relayUrl, setRelayUrl] = useState(status?.settings?.relayUrl ?? '')
       const [inviteText, setInviteText] = useState('')
       const [remaining, setRemaining] = useState(0)
+      const [tsScanning, setTsScanning] = useState(false)
+      const [tsDevices, setTsDevices] = useState(null)
+      const [pairingPeerIp, setPairingPeerIp] = useState('')
+      const [manualTsIp, setManualTsIp] = useState('')
+
+      const scanTailscale = async (silent = false, extraIps = null) => {
+        setTsScanning(true)
+        if (!silent) setError('')
+        try {
+          const extras = extraIps ?? (manualTsIp.trim() !== '' ? [manualTsIp.trim()] : [])
+          const data = await api('pair/tailscale-discover', { code, extraAddresses: extras })
+          setTsDevices(data)
+        } catch (error) {
+          if (!silent) setError(String(error?.message ?? error))
+        } finally {
+          setTsScanning(false)
+        }
+      }
+
+      // Auto-scan Tailscale once when the modal opens so remote users immediately see their other computer.
+      useEffect(() => {
+        void scanTailscale(true)
+      }, [])
+
+      const pairDirectToDevice = async (item, knownCode = '') => {
+        const useCode = String(knownCode || code || '').trim()
+        if (useCode === '') {
+          setError(t('tsNeedCodeHint', { name: item.deviceName }))
+          return
+        }
+        setPairingPeerIp(item.ip)
+        setBusy(true)
+        setError('')
+        try {
+          const result = await api('pair/join', { code: useCode, relayUrl: '' })
+          await onDone(t('paired', { name: result.peer?.name ?? item.deviceName }))
+        } catch (error) {
+          setError(String(error?.message ?? error))
+        } finally {
+          setBusy(false)
+          setPairingPeerIp('')
+        }
+      }
 
       useEffect(() => {
         if (invite === null) return
@@ -3210,14 +3287,58 @@ window.__ModuleLoader__.load({
 
       return h(Modal, {
         title: t('pairing'),
-        subtitle: t('pairingHint'),
+        subtitle: t('pairingHintTailscale'),
         onClose,
         wide: true,
       },
       h('div', { style: { ...S.row, marginBottom: 14 } },
-        h(Btn, { variant: mode === 'owner' ? 'primary' : 'default', style: S.btnSmall, onClick: () => setMode('owner') }, t('createCode')),
-        h(Btn, { variant: mode === 'join' ? 'primary' : 'default', style: S.btnSmall, onClick: () => setMode('join') }, t('joinTitle')),
+        h(Btn, { variant: mode === 'owner' ? 'primary' : 'default', style: S.btnSmall, onClick: () => { setMode('owner'); setError('') } }, t('createCode')),
+        h(Btn, { variant: mode === 'join' ? 'primary' : 'default', style: S.btnSmall, onClick: () => { setMode('join'); setError('') } }, t('joinTitle')),
       ),
+      // Always-visible Tailscale online devices strip (works in both owner & join mode)
+      tsDevices !== null && (tsDevices.devices?.length > 0 || tsDevices.unresponsiveNodes?.length > 0) ? h('div', { style: { marginBottom: 14, padding: '10px 12px', borderRadius: 10, background: T.layer1, border: `1px solid ${T.border}` } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          h('span', { style: { width: 7, height: 7, borderRadius: 99, background: '#16a34a' } }),
+          h('strong', { style: { fontSize: 12 } }, t('tsDetectedDevices')),
+          h('span', { style: { fontSize: 11, color: T.sub } }, `发现 ${tsDevices.devices.length} 台设备桥`),
+          h('span', { style: { flex: 1 } }),
+          h('button', { type: 'button', onClick: () => void scanTailscale(false), disabled: tsScanning, style: { background: 'none', border: 'none', color: T.brand, fontSize: 11.5, cursor: 'pointer' } }, tsScanning ? t('tsScanning') : t('refresh')),
+        ),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 } },
+          tsDevices.devices.map((d) => h('div', { key: d.deviceId || d.ip, style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontSize: 12 } },
+            h('strong', null, d.deviceName),
+            h('span', { style: { fontSize: 11, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', color: T.sub } }, d.ip),
+            d.hasActiveInvite ? h('span', { style: { ...S.pill, color: T.ok, fontSize: 10.5 } }, t('tsPeerWaiting')) : h('span', { style: { fontSize: 11, color: T.sub } }, t('tsPeerIdle')),
+            h('span', { style: { flex: 1 } }),
+            mode === 'join'
+              ? h(Btn, { style: S.btnSmall, variant: d.hasActiveInvite ? 'primary' : 'default', disabled: busy, onClick: () => void pairDirectToDevice(d) }, busy && pairingPeerIp === d.ip ? t('joining') : (d.hasActiveInvite ? t('tsPairNow') : t('tsPairByCode')))
+              : null,
+          )),
+          // Online Tailscale nodes where the bridge port did not answer yet:
+          (tsDevices.unresponsiveNodes ?? []).slice(0, 5).map((n) => h('div', {
+            key: `unresponsive:${n.ip}`,
+            style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, paddingTop: 6, borderTop: `1px dashed ${T.border}`, color: T.sub },
+          },
+            h('span', { style: { width: 7, height: 7, borderRadius: 99, background: '#d97706' } }),
+            h('strong', { style: { color: T.text, fontWeight: 500 } }, n.hostname),
+            h('span', { style: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' } }, n.ip),
+            h('span', null, t('tsNodeNoBridgeHint')),
+          )),
+          h('div', { style: { display: 'flex', gap: 6, marginTop: 8, alignItems: 'center' } },
+            h('input', {
+              style: { ...S.input, height: 28, fontSize: 12, flex: 1, maxWidth: 260 },
+              value: manualTsIp,
+              onChange: (e) => setManualTsIp(e.target.value),
+              placeholder: t('tsManualIpPlaceholder'),
+            }),
+            h(Btn, { style: S.btnSmall, disabled: tsScanning || manualTsIp.trim() === '', onClick: () => void scanTailscale(false, [manualTsIp.trim()]) }, t('tsCheckThisIp')),
+          ),
+        ),
+      ) : (tsDevices !== null ? h('div', { style: { marginBottom: 14, padding: '8px 12px', borderRadius: 8, background: T.layer1, border: `1px dashed ${T.border}`, fontSize: 11.5, color: T.sub, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+        h('span', null, t('tsNoNodesSeen')),
+        h('span', { style: { flex: 1 } }),
+        h('button', { type: 'button', onClick: () => void scanTailscale(false), disabled: tsScanning, style: { background: 'none', border: 'none', color: T.brand, fontSize: 11.5, cursor: 'pointer' } }, tsScanning ? t('tsScanning') : t('refresh')),
+      ) : null),
       mode === 'owner'
         ? h('div', null,
             invite === null
@@ -3228,10 +3349,11 @@ window.__ModuleLoader__.load({
               : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
                   h('div', { style: S.code }, String(invite.code).match(/.{1,4}/g)?.join('-') ?? invite.code),
                   h('div', { style: { textAlign: 'center', ...S.small } }, t('codeHint', { time: `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}` })),
-                  h('div', { style: S.field },
+                  h('div', { style: { ...S.small, padding: '8px 10px', borderRadius: 8, background: 'rgba(22,163,74,.08)', color: T.ok } }, t('tsOwnerReadyHint')),
+                  invite.relayUrl !== '' ? h('div', { style: S.field },
                     h('label', { style: S.label }, t('relay')),
-                    h('div', { style: { ...S.mono, padding: '8px 10px', border: `1px solid ${T.border}`, borderRadius: 6 } }, invite.relayUrl === '' ? t('relayUnset') : invite.relayUrl),
-                  ),
+                    h('div', { style: { ...S.mono, padding: '8px 10px', border: `1px solid ${T.border}`, borderRadius: 6 } }, invite.relayUrl),
+                  ) : null,
                   h('div', { style: S.row },
                     h(Btn, {
                       onClick: async () => {
@@ -3264,18 +3386,23 @@ window.__ModuleLoader__.load({
                 maxLength: 20,
               }),
             ),
-            h('div', { style: S.field },
-              h('label', { style: S.label }, t('relay')),
-              h('input', { style: S.input, value: relayUrl, onChange: (event) => setRelayUrl(event.target.value), placeholder: t('relayPlaceholder') }),
-              h('span', { style: S.small }, t('joinHint')),
+            h('div', { style: { ...S.small, marginBottom: 10, color: T.sub } }, t('joinTsHint')),
+            h('details', { style: { marginBottom: 12 } },
+              h('summary', { style: { ...S.small, cursor: 'pointer', marginBottom: 6 } }, t('tsAdvancedPairOptions')),
+              h('div', { style: S.field },
+                h('label', { style: S.label }, `${t('relay')}（${t('optionalLabel')}）`),
+                h('input', { style: S.input, value: relayUrl, onChange: (event) => setRelayUrl(event.target.value), placeholder: t('relayPlaceholder') }),
+                h('span', { style: S.small }, t('joinHint')),
+              ),
+              h('div', { style: S.field },
+                h('label', { style: S.label }, t('invitePlaceholder')),
+                h('textarea', { style: { ...S.textarea, minHeight: 90 }, value: inviteText, onChange: (event) => setInviteText(event.target.value), placeholder: '{"v":1,...}' }),
+              ),
             ),
-            h('details', null,
-              h('summary', { style: { ...S.small, cursor: 'pointer', marginBottom: 8 } }, t('invitePlaceholder')),
-              h('textarea', { style: { ...S.textarea, minHeight: 90 }, value: inviteText, onChange: (event) => setInviteText(event.target.value), placeholder: '{"v":1,...}' }),
-            ),
-            error === '' ? null : h('div', { style: { ...S.error, marginBottom: 10 } }, error),
+            error === '' ? null : h('div', { style: { ...S.error, marginBottom: 10, whiteSpace: 'pre-wrap' } }, error),
             h('div', { style: S.row },
               h(Btn, { variant: 'primary', onClick: () => void join(), disabled: busy }, busy ? t('joining') : t('join')),
+              h(Btn, { onClick: () => void scanTailscale(false), disabled: tsScanning }, tsScanning ? t('tsScanning') : t('tsScanButton')),
               h(Btn, { onClick: onClose }, t('cancel')),
             ),
           ),

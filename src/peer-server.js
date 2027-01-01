@@ -90,6 +90,14 @@ export class PeerServer {
       json(res, 200, { ok: true, ...this.bridge.publicIdentity(), port: this.port })
       return
     }
+    if (req.method === 'POST' && url.pathname === '/v1/pair/lookup') {
+      // Read-only discovery endpoint used over Tailscale/LAN to find which device
+      // holds a given pairing code without broadcasting the code itself.
+      const body = await readJson(req).catch(() => ({}))
+      const result = this.bridge.pairLookup(body)
+      json(res, 200, result)
+      return
+    }
     if (req.method === 'POST' && url.pathname === '/v1/pair/join') {
       const body = await readJson(req)
       const result = await this.bridge.handlePairJoin(body, 'direct')

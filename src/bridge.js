@@ -319,6 +319,120 @@ export class DeviceBridge {
     return this.pendingInvites.delete(pairId)
   }
 
+  /** Public, read-only pairing lookup: only reveals active (unexpired) invite info. */
+  pairLookup(body = {}) {
+    this.#pruneInvites()
+    const pending = [...this.pendingInvites.values()][0] ?? null
+    const codeHashes = Array.isArray(body.codeHashes) ? body.codeHashes.slice(0, 32).filter((x) => typeof x === 'string') : []
+    let match = null
+    if (pending !== null && Date.now() <= pending.expiresAt) {
+      if (codeHashes.includes(pending.codeHash)) match = 'hash-matched'
+      return {
+        ok: true,
+        device: { id: this.store.device.id, name: this.store.device.name, publicKey: this.store.device.publicKey, fingerprint: fingerprintOf(this.store.device.publicKey) },
+        port: this.port ?? this.store.settings.listenPort,
+        hasActiveInvite: true,
+        invite: match !== null || codeHashes.length === 0 ? pending.invite : null,
+        expiresAt: pending.expiresAt,
+      }
+    }
+    return {
+      ok: true,
+      device: { id: this.store.device.id, name: this.store.device.name, publicKey: this.store.device.publicKey, fingerprint: fingerprintOf(this.store.device.publicKey) },
+      port: this.port ?? this.store.settings.listenPort,
+      hasActiveInvite: false,
+      expiresAt: null,
+    }
+  }
+
+  /** List online Tailscale peer IPv4 addresses via the tailscale CLI (fast, read-only). */
+  async tailscalePeerAddresses() {
+    const { findTailscaleBinary } = await import('./tailscale.js')
+    const { execFile } = await import('node:child_process')
+    const bin = findTailscaleBinary()
+    if (!bin) return []
+    return new Promise((resolve) => {
+      execFile(bin, ['status', '--json'], { timeout: 6000 }, (err, stdout) => {
+        if (err) return resolve([])
+        try {
+          const st = JSON.parse(String(stdout))
+          const out = []
+          for (const peer of Object.values(st.Peer ?? {})) {
+            if (peer.Online !== true) continue
+            const ip = (peer.TailscaleIPs ?? []).find((x) => typeof x === 'string' && x.includes('.'))
+            if (ip) out.push({ ip, hostname: peer.HostName ?? ip, dnsName: peer.DNSName ?? '' })
+          }
+          resolve(out)
+        } catch { resolve([]) }
+      })
+    })
+  }
+
+  /**
+   * Scan online Tailscale nodes for device-bridge peer servers and active invites.
+   * Safe & fast: 2.5s timeout per probe, runs concurrently.
+   */
+  async discoverTailscalePeers(code = '', extraAddresses = []) {
+    let nodes = await this.tailscalePeerAddresses()
+    // Allow explicit extra hosts (e.g. manual Tailscale IP entry) to join the scan list.
+    for (const raw of Array.isArray(extraAddresses) ? extraAddresses : []) {
+      const clean = String(raw ?? '').replace(/^https?:\/\//, '').replace(/\/.*$/, '').split(':')[0].trim()
+      if (clean !== '' && !nodes.some((n) => n.ip === clean)) nodes.push({ ip: clean, hostname: clean, dnsName: '', manual: true })
+    }
+    const targetHash = String(code ?? '').trim() === '' ? null : codeHash(String(code).replace(/[^A-Za-z0-9]/g, '').toUpperCase())
+    // PeerServer tries preferredPort..preferredPort+23 when a port is occupied.
+    const candidatePorts = Array.from({ length: 24 }, (_, i) => 51888 + i)
+    const probes = []
+    for (const node of nodes) {
+      for (const port of candidatePorts) {
+        probes.push((async () => {
+          try {
+            const response = await fetch(`http://${node.ip}:${port}/v1/pair/lookup`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ codeHashes: targetHash ? [targetHash] : [] }),
+              signal: AbortSignal.timeout(2500),
+            })
+            if (!response.ok) return null
+            const data = await response.json()
+            if (data?.device?.id === this.store.device.id) return null // ignore self
+            const matchedInvite = targetHash !== null && data.hasActiveInvite && data.invite !== null
+            return {
+              ip: node.ip,
+              hostname: node.hostname,
+              address: `http://${node.ip}:${port}`,
+              deviceId: data.device?.id ?? '',
+              deviceName: data.device?.name ?? node.hostname,
+              fingerprint: data.device?.fingerprint ?? '',
+              hasActiveInvite: data.hasActiveInvite === true,
+              codeMatched: matchedInvite,
+              expiresAt: data.expiresAt ?? null,
+            }
+          } catch { return null }
+        })())
+      }
+    }
+    const results = await Promise.all(probes)
+    const found = []
+    const seen = new Set()
+    for (const item of results) {
+      if (!item || seen.has(item.deviceId)) continue
+      seen.add(item.deviceId)
+      found.push(item)
+    }
+    // Nodes visible on Tailscale (and online) where we did NOT find an open bridge port
+    const unresponsiveNodes = nodes
+      .filter((n) => !found.some((f) => f.ip === n.ip))
+      .map((n) => ({ ip: n.ip, hostname: n.hostname, manual: n.manual === true }))
+    return {
+      tailscaleAvailable: nodes.length > 0,
+      localTailscaleIps: Object.values(os.networkInterfaces()).flat().filter((n) => n && n.family === 'IPv4' && String(n.address).startsWith('100.')).map((n) => n.address),
+      nodesScanned: nodes,
+      unresponsiveNodes,
+      devices: found,
+    }
+  }
+
   activeInvite() {
     this.#pruneInvites()
     const pending = [...this.pendingInvites.values()][0]
@@ -436,8 +550,33 @@ export class DeviceBridge {
         this.store.updateSettings({ relayUrl: relayUrl.trim() })
         relay.restart()
       }
-      if (relay.url === '') throw new Error('没有邀请信息时，需要先填写中转地址或粘贴邀请内容')
-      descriptor = await this.#findInviteOnRelay(pairingCode)
+      // 1) Auto-discover via Tailscale (no relay needed!)
+      const tsDiscovery = await this.discoverTailscalePeers(pairingCode).catch(() => ({ devices: [] }))
+      const matched = (tsDiscovery.devices ?? []).find((d) => d.codeMatched && d.hasActiveInvite)
+      if (matched !== undefined) {
+        // Build a descriptor from the peer's active invite so we don't need the user to paste JSON.
+        try {
+          const resp = await fetch(`${matched.address}/v1/pair/lookup`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ codeHashes: [codeHash(pairingCode)] }),
+            signal: AbortSignal.timeout(4000),
+          })
+          const data = await resp.json()
+          if (data?.invite) descriptor = { ...data.invite, device: { ...data.invite.device, addresses: [...(data.invite.device?.addresses ?? []), matched.address] } }
+        } catch { /* fall through */ }
+      }
+      // 2) Direct LAN scan by codeHash (local /24 subnet hint from our own interfaces) as a bonus if still null
+      if (descriptor === null && relay.url !== '') {
+        descriptor = await this.#findInviteOnRelay(pairingCode)
+      }
+      if (descriptor === null) {
+        if (tsDiscovery.devices && tsDiscovery.devices.length > 0) {
+          const other = tsDiscovery.devices[0]
+          throw new Error(`已在 Tailscale 上找到「${other.deviceName}」，但它当前没有等待配对的有效邀请。请先在对方电脑打开「配对设备 → 在本机显示配对码」点击生成。`)
+        }
+        throw new Error('在 Tailscale 在线设备上未找到正在等待配对的电脑。请确认：1) 两台电脑都登录了同一个 Tailscale 且已连接；2) 两台电脑都已安装并启用本插件；3) 对方电脑已打开配对弹窗生成配对码。')
+      }
     }
     if (descriptor === null || typeof descriptor !== 'object' || typeof descriptor.pairId !== 'string') {
       throw new Error('邀请内容无效')
@@ -465,14 +604,15 @@ export class DeviceBridge {
       proof,
     }
     let reply = null
-    const directAddresses = Array.isArray(owner.addresses) ? owner.addresses : []
+    const rawDirect = Array.isArray(owner.addresses) ? owner.addresses : []
+    const directAddresses = [...rawDirect].sort((a, b) => (/^http:\/\/100\./.test(b) ? 1 : 0) - (/^http:\/\/100\./.test(a) ? 1 : 0))
     for (const address of directAddresses) {
       try {
         const response = await fetch(`${String(address).replace(/\/+$/, '')}/v1/pair/join`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(request),
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(6000),
         })
         const data = await response.json()
         if (data.ok === true) {

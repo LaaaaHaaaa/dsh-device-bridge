@@ -178,6 +178,10 @@ export function registerRoutes(ctx, bridge, logger = console) {
         return { cancelled: bridge.cancelInvite(body.pairId) }
       }
 
+      if (req.method === 'POST' && path === 'pair/tailscale-discover') {
+        const body = await readJson(req)
+        return bridge.discoverTailscalePeers(String(body.code ?? ''), Array.isArray(body.extraAddresses) ? body.extraAddresses : [])
+      }
       if (req.method === 'POST' && path === 'pair/join') {
         const body = await readJson(req)
         return bridge.joinInvite(body)
