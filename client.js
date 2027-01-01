@@ -229,6 +229,33 @@ window.__ModuleLoader__.load({
       planTunnels: 'Tunnels',
       planDomains: 'Domains',
       planConc: 'Concurrency',
+      wqCardTitle: 'Workspace query (AI)',
+      wqExplain: 'Tell the AI in any chat prompt which workspaces hold the answers — e.g. "You can check workspace 工作区 其他 for server environment info". When the AI calls workspace_query, this machine automatically creates a research session inside that workspace, collects the materials and returns the findings back to the AI.',
+      wqSendGuide: 'Send guide to current chat',
+      wqCopyGuide: 'Copy guide prompt',
+      wqSendHint: 'Sends a workspace availability guide as a user message into your currently open chat so the AI immediately knows what it can query.',
+      wqCopiedGuide: 'Workspace guide prompt copied to clipboard',
+      wqAvailableList: 'Queryable workspaces ({n})',
+      wqEmptyHint: 'Add a workspace on this computer or pair another computer to expose its workspaces.',
+      wqCopyOne: 'Copy prompt',
+      wqTestBtn: 'Try it',
+      wqCopiedOne: 'Prompt for "{name}" copied',
+      wqFillBelow: 'Selected "{name}" below — type your question and run.',
+      wqManualTitle: 'Run a query directly',
+      wqManualSub: 'Optional manual test of the workspace query pipeline',
+      wqManualWsLabel: 'Target workspace',
+      wqManualQLabel: 'Question / materials to collect',
+      wqManualQPlaceholder: 'e.g. Check server environment, deployment scripts and ports in this workspace',
+      wqRunBtn: 'Run query',
+      wqQuerying: 'Collecting…',
+      wqQueryingHint: 'Creating a session in the target workspace and waiting for the research agent to finish…',
+      wqPartial: 'Timed out (partial)',
+      wqComplete: 'Completed',
+      wqOpenSession: 'Open research session',
+      enterQueryFirst: 'Please enter the question to investigate',
+      noCurrentSessionHint: 'No active local chat is open. Open a chat or use "Copy guide prompt" instead.',
+      guideSent: 'Guide prompt sent to your current chat',
+      queryDone: 'Collected materials from "{name}"',
       providerCardTitle: 'Service provider & transport',
       provTabAuto: 'Auto',
       provTabAutoSub: 'P2P-first auto',
@@ -530,6 +557,33 @@ window.__ModuleLoader__.load({
       planTunnels: '在线隧道',
       planDomains: '域名名额',
       planConc: '单隧道并发',
+      wqCardTitle: 'AI 工作区查询',
+      wqExplain: '在任意对话里用提示词告诉 AI 可以去哪些工作区查资料，例如「服务器环境你可以查询 工作区 其他」。AI 调用 workspace_query 后，目标机器会自动在对应工作区下新建一个会话收集资料，整理完成后直接把结果回传给 AI。',
+      wqSendGuide: '发送指引到当前会话',
+      wqCopyGuide: '复制指引提示词',
+      wqSendHint: '把「本机及已连接电脑有哪些工作区可查询」的说明作为一条用户消息发到当前正打开的本机会话，AI 收到后即掌握查询能力。',
+      wqCopiedGuide: '已复制工作区指引提示词，可直接粘贴到任意会话',
+      wqAvailableList: '当前可查询的工作区（{n}）',
+      wqEmptyHint: '请在本机添加工作区，或先配对另一台电脑以查询其工作区。',
+      wqCopyOne: '复制提示词',
+      wqTestBtn: '试一下',
+      wqCopiedOne: '已复制「{name}」的提示词',
+      wqFillBelow: '已在下方选中「{name}」，输入问题后即可执行。',
+      wqManualTitle: '手动发起一次查询',
+      wqManualSub: '无需经过 AI，可直接验证目标工作区的资料收集会话',
+      wqManualWsLabel: '目标工作区',
+      wqManualQLabel: '要查询的问题',
+      wqManualQPlaceholder: '例如：查一下这个工作区里的服务器环境、部署脚本和端口配置',
+      wqRunBtn: '立即查询',
+      wqQuerying: '正在收集资料…',
+      wqQueryingHint: '已在目标工作区新建会话，正在等待该会话收集并整理资料…',
+      wqPartial: '超时（返回已收集部分）',
+      wqComplete: '已完成',
+      wqOpenSession: '查看收集会话',
+      enterQueryFirst: '请先填写要查询的问题',
+      noCurrentSessionHint: '当前没有正打开的本机会话，请改用「复制指引提示词」粘贴到目标会话。',
+      guideSent: '指引提示词已发送到当前会话',
+      queryDone: '已从「{name}」收集到资料',
       providerCardTitle: '服务商与传输',
       provTabAuto: '自动',
       provTabAutoSub: 'P2P 优先 · 自动兜底',
@@ -735,12 +789,8 @@ window.__ModuleLoader__.load({
       subtitle: { margin: '6px 0 0', color: T.sub, fontSize: 12.5 },
       row: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
       tabs: { display: 'flex', gap: 4, borderBottom: `1px solid ${T.border}`, paddingBottom: 0 },
-      tab: {
-        appearance: 'none', border: 'none', background: 'transparent', color: T.sub,
-        padding: '8px 12px', fontSize: 13, cursor: 'pointer', borderBottom: '2px solid transparent',
-        marginBottom: -1,
-      },
-      tabOn: { color: T.text, borderBottomColor: T.brand, fontWeight: 600 },
+      tab: {},
+      tabOn: {},
       card: { background: T.layer1, border: `1px solid ${T.border}`, borderRadius: 8, padding: 16 },
       cardTight: { background: T.layer1, border: `1px solid ${T.border}`, borderRadius: 8, padding: 12 },
       sectionTitle: { margin: 0, fontSize: 13.5, fontWeight: 650 },
@@ -1285,6 +1335,13 @@ window.__ModuleLoader__.load({
 .dsb-menu-sep{height:1px;margin:4px 6px;background:var(--dsw-alias-border-l1,#e5e9f0)}
 .dsb-menu-label{padding:5px 10px 3px;font-size:11px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary,#5b6573))}
 .dsb-notice{position:fixed;left:16px;bottom:56px;z-index:1190;display:flex;align-items:center;gap:10px;max-width:340px;padding:8px 12px;border-radius:10px;background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l2,#d8dee6);box-shadow:0 8px 24px rgba(0,0,0,.14);font-size:12px;color:var(--dsw-alias-label-primary,#1f2328)}
+.dsb-tab{appearance:none;border:none;border-bottom:2px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary,#5b6573);padding:8px 12px;font-size:13px;line-height:20px;cursor:pointer;margin-bottom:-1px}
+.dsb-tab:hover{color:var(--dsw-alias-label-primary,#1f2328)}
+.dsb-tab[data-on="true"]{color:var(--dsw-alias-label-primary,#1f2328);border-bottom:2px solid var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#2f6fed));font-weight:600}
+.dsb-toast{position:fixed;right:24px;bottom:24px;z-index:9999;max-width:min(520px,calc(100vw - 48px));display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:10px;font-size:12.5px;line-height:18px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#1f2328);border:1px solid var(--dsw-alias-border-primary,#d8dee6);box-shadow:0 8px 28px rgba(0,0,0,.18)}
+.dsb-toast[data-kind="ok"]{border-left:3px solid #16a34a}
+.dsb-toast[data-kind="err"]{border-left:3px solid #cf222e}
+.dsb-toast-close{appearance:none;border:none;background:transparent;color:inherit;opacity:.65;cursor:pointer;font-size:14px;padding:0 2px;line-height:1}
 .dsb-session-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:20px}
 .dsb-session[data-archived="true"] .dsb-session-title{color:var(--dsw-alias-label-caption,var(--dsw-alias-label-tertiary,#888))}
 .dsb-tag{flex:0 0 auto;display:inline-flex;align-items:center;height:18px;padding:0 5px;border-radius:4px;font-size:10.5px;line-height:18px;color:var(--dsw-alias-label-secondary,#5b6573);background:var(--dsw-alias-bg-layer-2,#eef1f5);white-space:nowrap}
@@ -2529,6 +2586,15 @@ window.__ModuleLoader__.load({
       const [pairOpen, setPairOpen] = useState(false)
       const [dialog, setDialog] = useState(null)
       const [notice, setNotice] = useState(null)
+      const noticeTimerRef = useRef(null)
+      const pushNotice = useCallback((next) => {
+        if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current)
+        noticeTimerRef.current = null
+        if (next === null || next === undefined) { setNotice(null); return }
+        setNotice({ ...next, id: Date.now() })
+        noticeTimerRef.current = setTimeout(() => setNotice(null), 4200)
+      }, [])
+      useEffect(() => () => { if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current) }, [])
       const locale = useLocale()
       const t = useMemo(() => createTranslator(locale), [locale])
 
@@ -2989,7 +3055,7 @@ window.__ModuleLoader__.load({
               ),
           notice === null ? null : h('div', { style: { ...(notice.kind === 'ok' ? S.okBox : S.error), marginTop: 12 } }, notice.text),
         ),
-        h(ProviderCard, { t, onNotice: setNotice, status, onRefreshStatus: refreshStatus }),
+        h(ProviderCard, { t, onNotice: pushNotice, status, onRefreshStatus: refreshStatus }),
         h('div', { style: S.card },
           h('h2', { style: S.sectionTitle }, t('security')),
           h('p', { style: { ...S.hint, marginTop: 8 } }, t('securityBody')),
@@ -3000,9 +3066,9 @@ window.__ModuleLoader__.load({
         status,
         groups,
         t,
-        onNotice: setNotice,
+        onNotice: pushNotice,
         onRefreshStatus: refreshStatus,
-        notice,
+        notice: null,
       })
 
       const tabs = [
@@ -3039,15 +3105,21 @@ window.__ModuleLoader__.load({
             onClose === undefined ? null : h(Btn, { onClick: onClose, title: t('cancel') }, '✕'),
           ),
         ),
-        h('div', { style: S.tabs }, tabs.map((item) => h('button', {
+        h('div', { style: S.tabs, role: 'tablist' }, tabs.map((item) => h('button', {
           key: item.id,
           type: 'button',
-          style: { ...S.tab, ...(tab === item.id ? S.tabOn : {}) },
-          onClick: () => setTab(item.id),
+          role: 'tab',
+          className: 'dsb-tab',
+          'data-on': tab === item.id ? 'true' : undefined,
+          'aria-selected': tab === item.id ? 'true' : 'false',
+          onClick: () => { pushNotice(null); setTab(item.id) },
         }, item.label))),
         tab === 'session' && selected !== null ? renderSession() : tab === 'sync' ? renderSyncTab() : renderDevicesTab(),
-        notice !== null && tab !== 'devices'
-          ? h('div', { style: notice.kind === 'ok' ? S.okBox : S.error }, notice.text)
+        notice !== null
+          ? h('div', { className: 'dsb-toast', 'data-kind': notice.kind, role: 'status' },
+              h('span', { style: { flex: 1 } }, notice.text),
+              h('button', { type: 'button', className: 'dsb-toast-close', 'aria-label': t('cancel'), onClick: () => pushNotice(null) }, '×'),
+            )
           : null,
         pairOpen ? h(PairModal, {
           status,
@@ -3641,18 +3713,20 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function SyncTab({ status, groups, t, onNotice, onRefreshStatus, notice }) {
+    function SyncTab({ status, groups, t, onNotice, onRefreshStatus }) {
       const [peerId, setPeerId] = useState(status?.peers?.[0]?.id ?? '')
       const [scopes, setScopes] = useState(status?.settings?.memoryScopes ?? ['user', 'shared'])
       const [busy, setBusy] = useState('')
       const [filePeer, setFilePeer] = useState(status?.peers?.[0]?.id ?? '')
       const [workspaces, setWorkspaces] = useState([])
       const [workspaceId, setWorkspaceId] = useState('')
-      const [source, setSource] = useState('')
-      const [targetPeer, setTargetPeer] = useState(status?.peers?.[0]?.id ?? '')
-      const [targetWorkspaces, setTargetWorkspaces] = useState([])
-      const [targetWorkspace, setTargetWorkspace] = useState('')
-      const [instruction, setInstruction] = useState('')
+      // AI workspace-query state
+      const [catalog, setCatalog] = useState([])
+      const [catalogLoading, setCatalogLoading] = useState(false)
+      const [manualQuestion, setManualQuestion] = useState('')
+      const [queryResult, setQueryResult] = useState(null)
+      const [activeTab, setActiveTab] = useState('query') // 'query' | 'memory' | 'files'
+      const [localSessionChoice, setLocalSessionChoice] = useState('')
 
       useEffect(() => {
         if (peerId === '' && (status?.peers ?? []).length > 0) setPeerId(status.peers[0].id)
@@ -3665,32 +3739,42 @@ window.__ModuleLoader__.load({
         }
         let cancelled = false
         api(`workspaces?peer=${encodeURIComponent(filePeer)}`)
-          .then((data) => {
-            if (!cancelled) setWorkspaces(data.workspaces ?? [])
-          })
-          .catch((error) => {
-            if (!cancelled) onNotice({ kind: 'err', text: String(error?.message ?? error) })
-          })
-        return () => {
-          cancelled = true
-        }
+          .then((data) => { if (!cancelled) setWorkspaces(data.workspaces ?? []) })
+          .catch(() => { if (!cancelled) setWorkspaces([]) })
+        return () => { cancelled = true }
       }, [filePeer])
 
-      useEffect(() => {
-        if (targetPeer === '') {
-          setTargetWorkspaces([])
-          return
+      const loadCatalog = useCallback(async () => {
+        setCatalogLoading(true)
+        try {
+          const data = await api('workspace-catalog')
+          setCatalog(data.workspaces ?? [])
+        } catch {
+          /* keep local fallback from groups */
+          const local = (groups ?? []).filter((g) => g.peer === 'local')
+          setCatalog(local.flatMap((g) => (g.workspaces ?? []).map((w) => ({
+            deviceName: g.device?.name ?? t('local'),
+            peerRef: 'local',
+            isLocal: true,
+            workspaceId: w.id,
+            workspaceTitle: w.title,
+            path: w.path ?? '',
+          }))))
+        } finally {
+          setCatalogLoading(false)
         }
-        let cancelled = false
-        api(`workspaces?peer=${encodeURIComponent(targetPeer)}`)
-          .then((data) => {
-            if (!cancelled) setTargetWorkspaces(data.workspaces ?? [])
-          })
-          .catch(() => {})
-        return () => {
-          cancelled = true
-        }
-      }, [targetPeer])
+      }, [groups, t])
+
+      useEffect(() => { void loadCatalog() }, [loadCatalog])
+
+      // Find currently visible main session in the native session store so we can send the prompt to it directly.
+      const findCurrentLocalSessionId = useCallback(() => {
+        try {
+          const snap = pluginCtx?.get?.('sessions')?.list?.getSnapshot?.()
+          const present = Object.values(snap?.byId ?? {}).find((row) => (row.retainedBy?.mainView ?? 0) > 0)
+          return present?.id ?? ''
+        } catch { return '' }
+      }, [])
 
       const localSessions = useMemo(() => {
         const local = groups.find((group) => group.peer === 'local')
@@ -3698,8 +3782,86 @@ window.__ModuleLoader__.load({
           ...(local?.workspaces ?? []).flatMap((workspace) => (workspace.sessions ?? []).map((session) => ({ ...session, workspace: workspace.title }))),
           ...(local?.loose ?? []).map((session) => ({ ...session, workspace: '' })),
         ]
-        return all.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 30)
+        return all.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 40)
       }, [groups])
+
+      const buildGuideText = useCallback((items) => {
+        const localItems = items.filter((w) => w.isLocal)
+        const remoteByDevice = new Map()
+        for (const w of items.filter((x) => !x.isLocal)) {
+          if (!remoteByDevice.has(w.deviceName)) remoteByDevice.set(w.deviceName, [])
+          remoteByDevice.get(w.deviceName).push(w.workspaceTitle)
+        }
+        const lines = ['【可查询工作区指引】', '当我们的对话涉及以下工作区里的资料、配置、代码或服务器环境时，请直接调用 workspace_query 工具去对应工作区收集资料，不要凭猜测回答（工作区查询会在目标机器的那个工作区下自动创建一个资料收集会话并返回结果）。', '', '本机可查询的工作区：']
+        if (localItems.length === 0) lines.push('- （暂无）')
+        for (const w of localItems) lines.push(`- 「${w.workspaceTitle}」${w.path ? `（${w.path}）` : ''}`)
+        if (remoteByDevice.size > 0) {
+          lines.push('', '其他已配对电脑上的工作区（调用时指定 peerId / 设备名）：')
+          for (const [dev, titles] of remoteByDevice) {
+            for (const title of titles) lines.push(`- 设备「${dev}」的工作区「${title}」`)
+          }
+        }
+        lines.push('', '示例：')
+        const first = localItems[0]?.workspaceTitle
+        if (first) lines.push(`- 用户说“XX环境你可以查询 ${first}”时，你就调用 workspace_query({ workspace: "${first}", query: "XX环境…" })。`)
+        lines.push('- 也可以用 workspace_catalog 工具查看实时的可用工作区清单。')
+        return lines.join('\n')
+      }, [])
+
+      const copyText = async (text, okText) => {
+        try {
+          await navigator.clipboard.writeText(text)
+          onNotice({ kind: 'ok', text: okText })
+        } catch {
+          // Fallback textarea copy
+          const ta = document.createElement('textarea')
+          ta.value = text
+          document.body.appendChild(ta)
+          ta.select()
+          try { document.execCommand('copy') } catch { /* ignore */ }
+          document.body.removeChild(ta)
+          onNotice({ kind: 'ok', text: okText })
+        }
+      }
+
+      const sendGuideToSession = async () => {
+        if (catalog.length === 0) return
+        const targetSessionId = findCurrentLocalSessionId()
+        if (targetSessionId === '') {
+          onNotice({ kind: 'err', text: t('noCurrentSessionHint') })
+          return
+        }
+        setBusy('sendGuide')
+        try {
+          await api('session/prompt', { peer: 'local', sessionId: targetSessionId, text: buildGuideText(catalog), mode: 'queue' })
+          onNotice({ kind: 'ok', text: t('guideSent') })
+        } catch (error) {
+          onNotice({ kind: 'err', text: String(error?.message ?? error) })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const runQueryNow = async (workspaceTitle, deviceName, explicitQuery) => {
+        const q = String(explicitQuery ?? manualQuestion ?? '').trim()
+        if (q === '') {
+          onNotice({ kind: 'err', text: t('enterQueryFirst') })
+          return
+        }
+        setBusy('query')
+        setQueryResult(null)
+        try {
+          const body = { peer: 'local', workspace: workspaceTitle, query: q, timeoutMs: 200_000 }
+          const data = await api('workspace/query', body, 230_000)
+          setQueryResult(data)
+          onNotice({ kind: 'ok', text: t('queryDone', { name: data.workspaceTitle }) })
+          await loadCatalog()
+        } catch (error) {
+          onNotice({ kind: 'err', text: String(error?.message ?? error) })
+        } finally {
+          setBusy('')
+        }
+      }
 
       const toggleScope = (scope) => {
         setScopes((current) => current.includes(scope) ? current.filter((item) => item !== scope) : [...current, scope])
@@ -3733,26 +3895,6 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const handoff = async () => {
-        if (source === '' || targetPeer === '' || targetWorkspace === '') return
-        setBusy('handoff')
-        onNotice(null)
-        try {
-          const result = await api('session/handoff', {
-            peer: targetPeer,
-            sessionId: source,
-            workspaceId: targetWorkspace,
-            instruction,
-          })
-          onNotice({ kind: 'ok', text: t('handoffDone', { id: result.sessionId }) })
-          setInstruction('')
-        } catch (error) {
-          onNotice({ kind: 'err', text: String(error?.message ?? error) })
-        } finally {
-          setBusy('')
-        }
-      }
-
       const peerSelect = (value, onChange, allowEmpty = false) => h('select', {
         style: { ...S.input, padding: '0 8px' },
         value,
@@ -3762,8 +3904,126 @@ window.__ModuleLoader__.load({
       (status?.peers ?? []).map((peer) => h('option', { key: peer.id, value: peer.id }, peer.name)),
       )
 
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-        h('div', { style: S.card },
+      const subTabs = [
+        { id: 'query', label: t('wqCardTitle') },
+        { id: 'memory', label: t('memory') },
+        { id: 'files', label: t('filesTitle') },
+      ]
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        // Segmented sub-tabs inside Sync so only one area renders at a time (no long stacked page)
+        h('div', { style: { display: 'inline-flex', alignSelf: 'flex-start', background: T.layer1, border: `1px solid ${T.border}`, borderRadius: 9, padding: 3, gap: 3 } },
+          subTabs.map((st) => {
+            const on = activeTab === st.id
+            return h('button', {
+              key: st.id, type: 'button',
+              onClick: () => { onNotice(null); setActiveTab(st.id) },
+              style: { border: 'none', borderRadius: 7, padding: '5px 14px', fontSize: 12.5, fontWeight: on ? 600 : 400, cursor: 'pointer', background: on ? T.text : 'transparent', color: on ? T.base : T.sub },
+            }, st.label)
+          }),
+        ),
+
+        activeTab === 'query' ? h(React.Fragment, null,
+          h('div', { style: S.card },
+            h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+              h('h2', { style: S.sectionTitle }, t('wqCardTitle')),
+              h(Btn, { style: S.btnSmall, disabled: catalogLoading, onClick: () => void loadCatalog() }, catalogLoading ? t('loading') : t('refresh')),
+            ),
+            h('p', { style: { ...S.hint, marginTop: 8 } }, t('wqExplain')),
+
+            h('div', { style: { display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' } },
+              h(Btn, { variant: 'primary', style: S.btnSmall, disabled: catalog.length === 0 || busy !== '', onClick: () => void sendGuideToSession() }, busy === 'sendGuide' ? t('providerWorking') : t('wqSendGuide')),
+              h(Btn, { style: S.btnSmall, disabled: catalog.length === 0, onClick: () => void copyText(buildGuideText(catalog), t('wqCopiedGuide')) }, t('wqCopyGuide')),
+            ),
+            h('div', { style: { ...S.small, marginTop: 6, fontSize: 11.5 } }, t('wqSendHint')),
+
+            // Example prompt template preview box
+            h('div', { style: { marginTop: 12, padding: '10px 12px', borderRadius: 9, background: T.layer1, border: `1px solid ${T.border}`, fontSize: 12, lineHeight: 1.6, color: T.sub, whiteSpace: 'pre-wrap' } },
+              buildGuideText(catalog.slice(0, 5)).split('\n').slice(0, 7).join('\n') + (catalog.length > 0 ? '\n…' : ''),
+            ),
+
+            // Available workspace list with quick one-line prompt buttons
+            h('div', { style: { marginTop: 14 } },
+              h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 8 } }, t('wqAvailableList', { n: catalog.length })),
+              catalog.length === 0 ? h(Empty, { title: t('noPeers'), hint: t('wqEmptyHint') }) :
+                h('div', { style: { border: `1px solid ${T.border}`, borderRadius: 9, overflow: 'hidden' } },
+                  catalog.slice(0, 30).map((w, idx) => h('div', {
+                    key: `${w.deviceName}:${w.workspaceId}`,
+                    style: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 11px', fontSize: 12, background: idx % 2 === 0 ? 'transparent' : T.layer1, borderTop: idx === 0 ? 'none' : `1px solid ${T.border}` },
+                  },
+                  h('span', { style: { ...S.pill, fontSize: 10.5, flex: '0 0 auto' } }, w.isLocal ? t('local') : w.deviceName),
+                  h('strong', { style: { fontWeight: 600, flex: '0 0 auto' } }, w.workspaceTitle),
+                  h('span', { style: { flex: 1, color: T.sub, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 11, minWidth: 0 } }, w.path),
+                  h(Btn, {
+                    style: S.btnSmall,
+                    onClick: () => void copyText(
+                      w.isLocal
+                        ? `关于「${w.workspaceTitle}」里的资料，你可以调用 workspace_query({ workspace: "${w.workspaceTitle}", peerId: "local", query: "..." }) 去这个工作区查一下。`
+                        : `关于「${w.deviceName}」上「${w.workspaceTitle}」里的资料，你可以调用 workspace_query({ workspace: "${w.workspaceTitle}", peerId: "${w.deviceName}", query: "..." }) 去查一下。`,
+                      t('wqCopiedOne', { name: w.workspaceTitle }),
+                    ),
+                  }, t('wqCopyOne')),
+                  h(Btn, {
+                    style: S.btnSmall,
+                    disabled: busy !== '',
+                    title: t('wqQuickTest'),
+                    onClick: () => {
+                      const sel = document.getElementById('dsb-wq-manual-ws')
+                      if (sel) sel.value = w.workspaceTitle
+                      const el = document.getElementById('dsb-wq-manual-q')
+                      if (el) el.focus()
+                      onNotice({ kind: 'ok', text: t('wqFillBelow', { name: w.workspaceTitle }) })
+                    },
+                  }, t('wqTestBtn')),
+                )),
+              ),
+            ),
+          ),
+
+          // Optional manual one-shot query preview (for user to try a query without AI)
+          h('div', { style: S.card },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+              h('h2', { style: S.sectionTitle }, t('wqManualTitle')),
+              h('span', { style: S.small }, t('wqManualSub')),
+            ),
+            h('div', { style: { ...S.grid2, marginTop: 10 } },
+              h('div', { style: S.field },
+                h('label', { style: S.label }, t('wqManualWsLabel')),
+                h('select', { id: 'dsb-wq-manual-ws', style: S.input, defaultValue: catalog[0]?.workspaceTitle ?? '' },
+                  catalog.map((w) => h('option', { key: `${w.deviceName}:${w.workspaceId}`, value: w.workspaceTitle }, `${w.isLocal ? '' : w.deviceName + ' · '}${w.workspaceTitle}`)),
+                ),
+              ),
+              h('div', { style: S.field },
+                h('label', { style: S.label }, t('wqManualQLabel')),
+                h('input', { id: 'dsb-wq-manual-q', style: S.input, value: manualQuestion, placeholder: t('wqManualQPlaceholder'), onChange: (e) => setManualQuestion(e.target.value) }),
+              ),
+            ),
+            h('div', { style: { ...S.row, marginTop: 10 } },
+              h(Btn, {
+                variant: 'primary', style: S.btnSmall, disabled: busy !== '',
+                onClick: () => {
+                  const wsTitle = document.getElementById('dsb-wq-manual-ws')?.value || catalog[0]?.workspaceTitle || ''
+                  const q = manualQuestion.trim()
+                  if (!wsTitle || q === '') { onNotice({ kind: 'err', text: t('enterQueryFirst') }); return }
+                  void runQueryNow(wsTitle, '本机', q)
+                },
+              }, busy === 'query' ? t('wqQuerying') : t('wqRunBtn')),
+              busy === 'query' ? h('span', { style: S.small }, t('wqQueryingHint')) : null,
+            ),
+            queryResult === null ? null : h('div', { style: { marginTop: 12, padding: '12px', borderRadius: 9, background: T.layer1, border: `1px solid ${T.border}` } },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12 } },
+                h('strong', null, queryResult.workspaceTitle),
+                queryResult.partial ? h('span', { style: { ...S.pill, color: T.warn } }, t('wqPartial')) : h('span', { style: { ...S.pill, color: T.ok } }, t('wqComplete')),
+                h('span', { style: S.small }, `${(Number(queryResult.durationMs || 0) / 1000).toFixed(1)}s`),
+                h('span', { style: { flex: 1 } }),
+                h(Btn, { style: S.btnSmall, onClick: () => openSessionInDsh(queryResult.sessionId) }, t('wqOpenSession')),
+              ),
+              h('pre', { style: { margin: '8px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'inherit', fontSize: 12.5, lineHeight: 1.65, color: T.text } }, queryResult.answer),
+            ),
+          ),
+        ) : null,
+
+        activeTab === 'memory' ? h('div', { style: S.card },
           h('h2', { style: S.sectionTitle }, t('memory')),
           h('p', { style: S.hint }, status?.memory?.available ? t('memoryAvailable') : t('memoryMissing')),
           (status?.peers ?? []).length === 0
@@ -3785,12 +4045,13 @@ window.__ModuleLoader__.load({
                   ),
                 ),
                 h('div', { style: S.row },
-                  h(Btn, { variant: 'primary', onClick: () => void runSync('pull'), disabled: busy !== '' || !status?.memory?.available }, busy === 'memory' ? t('syncing') : t('pullMemory')),
-                  h(Btn, { onClick: () => void runSync('push'), disabled: busy !== '' || !status?.memory?.available }, busy === 'memory' ? t('syncing') : t('pushMemory')),
+                  h(Btn, { variant: 'primary', style: S.btnSmall, onClick: () => void runSync('pull'), disabled: busy !== '' || !status?.memory?.available }, busy === 'memory' ? t('syncing') : t('pullMemory')),
+                  h(Btn, { style: S.btnSmall, onClick: () => void runSync('push'), disabled: busy !== '' || !status?.memory?.available }, busy === 'memory' ? t('syncing') : t('pushMemory')),
                 ),
               ),
-        ),
-        h('div', { style: S.card },
+        ) : null,
+
+        activeTab === 'files' ? h('div', { style: S.card },
           h('h2', { style: S.sectionTitle }, t('filesTitle')),
           h('p', { style: S.hint }, t('filesHint')),
           h('div', { style: { ...S.grid2, marginTop: 12 } },
@@ -3810,49 +4071,8 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
-          h(Btn, { variant: 'primary', onClick: () => void pullWorkspace(), disabled: busy !== '' || filePeer === '' || workspaceId === '' }, busy === 'files' ? t('pulling') : t('pull')),
-        ),
-        h('div', { style: S.card },
-          h('h2', { style: S.sectionTitle }, t('handoff')),
-          h('p', { style: S.hint }, t('handoffHint')),
-          h('div', { style: { ...S.grid2, marginTop: 12 } },
-            h('div', { style: S.field },
-              h('label', { style: S.label }, t('sourceSession')),
-              h('select', {
-                style: { ...S.input, padding: '0 8px' },
-                value: source,
-                onChange: (event) => setSource(event.target.value),
-              },
-              h('option', { value: '' }, t('pickSession')),
-              localSessions.map((session) => h('option', { key: session.id, value: session.id }, `${session.title}${session.workspace === '' ? '' : ' · ' + session.workspace}`)),
-              ),
-            ),
-            h('div', { style: S.field },
-              h('label', { style: S.label }, t('selectPeer')),
-              peerSelect(targetPeer, (value) => {
-                setTargetPeer(value)
-                setTargetWorkspace('')
-              }, true),
-            ),
-            h('div', { style: S.field },
-              h('label', { style: S.label }, t('targetWorkspace')),
-              h('select', {
-                style: { ...S.input, padding: '0 8px' },
-                value: targetWorkspace,
-                onChange: (event) => setTargetWorkspace(event.target.value),
-              },
-              h('option', { value: '' }, t('pickWorkspace')),
-              targetWorkspaces.map((workspace) => h('option', { key: workspace.id, value: workspace.id }, workspace.title)),
-              ),
-            ),
-            h('div', { style: S.field },
-              h('label', { style: S.label }, t('instruction')),
-              h('input', { style: S.input, value: instruction, onChange: (event) => setInstruction(event.target.value), placeholder: t('instructionPlaceholder') }),
-            ),
-          ),
-          h(Btn, { variant: 'primary', onClick: () => void handoff(), disabled: busy !== '' || source === '' || targetPeer === '' || targetWorkspace === '' }, busy === 'handoff' ? t('handingOff') : t('handoffButton')),
-        ),
-        notice === null ? null : h('div', { style: notice.kind === 'ok' ? S.okBox : S.error }, notice.text),
+          h(Btn, { variant: 'primary', style: S.btnSmall, onClick: () => void pullWorkspace(), disabled: busy !== '' || filePeer === '' || workspaceId === '' }, busy === 'files' ? t('pulling') : t('pull')),
+        ) : null,
       )
     }
 

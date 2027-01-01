@@ -311,6 +311,14 @@ export function registerRoutes(ctx, bridge, logger = console) {
         return bridge.call(peer, target[0], target[1], target[2])
       }
 
+      if (req.method === 'GET' && path === 'workspace-catalog') {
+        return bridge.workspaceCatalog()
+      }
+      if (req.method === 'POST' && path === 'workspace/query') {
+        const body = await readJson(req)
+        return bridge.workspaceQuery(body ?? {})
+      }
+
       if (req.method === 'POST' && path === 'session/handoff') {
         const body = await readJson(req)
         return bridge.handoff(String(body.peer ?? ''), String(body.sessionId ?? ''), body.workspaceId, String(body.instruction ?? ''))

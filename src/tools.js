@@ -120,6 +120,26 @@ export function registerTools(ctx, bridge, logger = console) {
     )))
 
     register(clean(tool(
+      'workspace_query',
+      'Ask a specific workspace on this machine OR a paired device to research a question. Creates a new read-only research session inside that workspace on the target machine, waits for its agent to inspect the files/configs and report back, and returns its answer directly. Use when the user says things like "服务器环境你可以查询 工作区 其他" or asks you to check material in another workspace/device.',
+      {
+        workspace: { type: 'string', description: 'Workspace title (or unique part of it) to query, e.g. "工作区 其他".' },
+        query: { type: 'string', description: 'The specific question or materials to investigate, e.g. "查询服务器环境信息（IP、SSH、服务部署情况）".' },
+        peerId: { type: 'string', description: 'Optional target device id or device name (from device_list). Omit or pass "local" to query a workspace on THIS computer; pass another paired computer to have THAT computer query its workspace.' },
+        timeoutMs: { type: 'number', description: 'Optional max wait in ms (default 240000, max 600000).' },
+        __required: ['workspace', 'query'],
+      },
+      async ({ workspace, query, peerId, timeoutMs }) => bridge.workspaceQuery({ workspace, query, peerId, timeoutMs }),
+    )))
+
+    register(clean(tool(
+      'workspace_catalog',
+      'List workspaces available for workspace_query on this machine and online paired computers, with their titles and owning device names.',
+      {},
+      async () => bridge.workspaceCatalog(),
+    )))
+
+    register(clean(tool(
       'device_pull_workspace',
       'Copy a remote workspace into this machine under $DSH_HOME/device-bridge/mirrors. Returns the local directory, file count and bytes.',
       {

@@ -84,6 +84,18 @@ function textOfMessage(message) {
     .join('\n')
 }
 
+function textFromRecordEntry(entry) {
+  if (!entry || typeof entry !== 'object') return ''
+  const ev = entry.event ?? entry
+  const type = String(ev?.type ?? entry?.type ?? '')
+  const data = ev?.data ?? ev
+  const text = textOfMessage(data).trim()
+  if (text !== '' && (type === 'assistant/message' || type.includes('assistant'))) return text
+  // Some projections return plain message objects
+  if (entry?.role === 'assistant') return textOfMessage(entry)
+  return ''
+}
+
 function collectNetworkAddresses(port) {
   const out = []
   for (const entries of Object.values(os.networkInterfaces())) {
@@ -647,6 +659,11 @@ export class DeviceBridge {
     if (this.store.settings.providerUrl) push(this.store.settings.providerUrl, 'provider')
     for (const address of peer.addresses ?? []) push(address, 'direct')
     const isProvider = (address) => address === this.store.settings.providerUrl || this.providerUrls.includes(address)
+    // Non-idempotent calls (like workspace.query which creates a session on the peer)
+    // must NEVER be replayed to another candidate URL after a request timeout, or the
+    // same question would spawn duplicate research sessions.
+    const nonIdempotent = method === 'workspace.query' || method === 'sessions.prompt' || method === 'sessions.create'
+    const perHttpTimeout = method === 'workspace.query' ? timeoutMs + 30_000 : Math.min(timeoutMs, 25_000)
     for (const candidate of candidates) {
       let envelope = null
       try {
@@ -654,11 +671,16 @@ export class DeviceBridge {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(request),
-          signal: AbortSignal.timeout(Math.min(timeoutMs, 25_000)),
+          signal: AbortSignal.timeout(perHttpTimeout),
         })
-        if (!response.ok) continue
+        if (!response.ok) {
+          if (response.status >= 400 && response.status < 500) continue
+          continue
+        }
         envelope = await response.json()
-      } catch {
+      } catch (error) {
+        const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+        if (nonIdempotent && isTimeout) throw error
         continue
       }
       let body
@@ -778,6 +800,8 @@ export class DeviceBridge {
         return { state: this.p2p.state(peer.id), available: this.p2p.available !== false }
       case 'workspaces.list':
         return this.localWorkspaces()
+      case 'workspace.query':
+        return this.collectWorkspaceQuery(params ?? {}, { remotePeerId: peer?.id })
       case 'sessions.events':
         return this.sessionEvents(params.sessionId, params.maxMessages)
       case 'sessions.prompt':
@@ -1490,6 +1514,210 @@ export class DeviceBridge {
    * Hand a local session's recent context to a new session on the peer. This is
    * the hive-style "ask the other machine to take over" path.
    */
+  /**
+   * Find a local workspace by id or exact/fuzzy title. Returns { match, candidates }.
+   */
+  findLocalWorkspace({ workspaceId, workspace }) {
+    const list = this.localWorkspaceIndexCache?.data ?? null
+    return { list }
+  }
+
+  async #resolveLocalWorkspace(params) {
+    const local = await this.localWorkspaces()
+    const list = Array.isArray(local.workspaces) ? local.workspaces : []
+    const wid = String(params.workspaceId ?? '').trim()
+    if (wid !== '') {
+      const byId = list.find((w) => String(w.id) === wid)
+      if (byId !== undefined) return { match: byId, available: list }
+    }
+    const query = String(params.workspace ?? '').trim().toLowerCase()
+    if (query !== '') {
+      const exact = list.find((w) => String(w.title).toLowerCase() === query)
+        ?? list.find((w) => String(w.id).toLowerCase() === query)
+      if (exact !== undefined) return { match: exact, available: list }
+      const partial = list.filter((w) => String(w.title).toLowerCase().includes(query) || query.includes(String(w.title).toLowerCase()))
+      if (partial.length === 1) return { match: partial[0], available: list }
+      if (partial.length > 1) return { match: null, ambiguous: partial, available: list }
+    }
+    return { match: null, available: list }
+  }
+
+  /** Build a prompt for a collection session inside the target workspace. */
+  buildWorkspaceQueryPrompt(query, requester) {
+    const origin = requester ?? '用户当前对话'
+    return [
+      `收到一项来自「${origin}」的资料查询请求，请在你当前所在的这个工作区目录内收集资料并作答。`,
+      '',
+      `查询问题：${query}`,
+      '',
+      '要求：',
+      '1. 只读且高效：优先读取这个工作区里的 README、说明文档、配置清单、部署记录等核心文件（先 ls/grep 定位，通常 2~5 次文件/命令读取就够），不要大范围遍历无关目录、不要修改任何文件、不要安装依赖或启动服务。',
+      '2. 尽快给出结论：一旦拿到足够依据就直接输出最终结果（分点的精炼摘要，附关键文件路径作为依据），不要反复验证细节；找不到的内容直接说明未找到，不要编造。',
+      '3. 重要：不要调用任何跨设备工具（如 workspace_query、workspace_catalog、device_* 等），只查当前这台电脑、当前工作区目录里的资料。',
+    ].join('\n')
+  }
+
+  /**
+   * Collect information from one local workspace in a freshly created session.
+   * Never delegates further via cross-device tools; returns the assistant's answer.
+   */
+  async collectWorkspaceQuery(params = {}, opts = {}) {
+    const startedAt = Date.now()
+    const query = String(params.query ?? params.question ?? '').trim()
+    if (query === '') throw new Error('请提供要查询的问题（query）')
+    const { match, ambiguous, available } = await this.#resolveLocalWorkspace(params)
+    if (match === undefined || match === null) {
+      const names = (ambiguous ?? available ?? []).map((w) => w.title)
+      const err = new Error(
+        (ambiguous && ambiguous.length > 1 ? '匹配到多个工作区，请更精确地指定工作区名' : '这台电脑上没有找到名为「' + String(params.workspace ?? params.workspaceId ?? '') + '」的工作区')
+        + (names.length > 0 ? `。可用工作区：${names.join('、')}` : '（本机暂无工作区）'),
+      )
+      err.code = ambiguous && ambiguous.length > 1 ? 'workspace/ambiguous' : 'workspace/not-found'
+      throw err
+    }
+
+    const timeoutMs = Math.min(Math.max(Number(params.timeoutMs) || 240_000, 15_000), 600_000)
+    const short = query.length > 36 ? `${query.slice(0, 36)}…` : query
+    const created = await this.sessionCreate({ workspaceId: match.id })
+    const sessionId = created.sessionId
+    const deviceName = this.store.device.name ?? os.hostname()
+    try { await this.sessionRename(sessionId, `资料查询 · ${short}`) } catch { /* title is best-effort */ }
+
+    // Read cursor before prompting so only this query's answer is collected.
+    let afterSeq = -1
+    try {
+      const st = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(10_000))
+      if (typeof st?.cursor === 'number') afterSeq = st.cursor
+    } catch { /* fresh session has no events */ }
+
+    const promptText = this.buildWorkspaceQueryPrompt(query, opts.remotePeerId !== undefined ? `远程设备 ${opts.remotePeerId} 上的 Agent` : '用户当前对话的 Agent')
+    await this.sessionPrompt(sessionId, promptText, 'queue')
+
+    // Small grace window so the just-queued turn transitions into running state.
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    const result = await this.#awaitSessionAnswer(sessionId, afterSeq, timeoutMs)
+    return {
+      ok: true,
+      deviceId: this.store.device.id,
+      deviceName,
+      workspaceId: match.id,
+      workspaceTitle: match.title,
+      workspacePath: match.path ?? '',
+      sessionId,
+      sessionTitle: `资料查询 · ${short}`,
+      reason: result.reason,
+      partial: result.partial === true,
+      answer: result.answer,
+      durationMs: Date.now() - startedAt,
+    }
+  }
+
+  /** Wait for a Session turn to finish and return its final assistant reply. */
+  async #awaitSessionAnswer(sessionId, afterSeq, timeoutMs) {
+    const startAt = Date.now()
+    const deadline = startAt + timeoutMs
+    let sawRunning = false
+    let idleStreak = 0
+    let lastTexts = []
+    const collectAssistantTexts = (messages) => {
+      // Keep assistant messages produced after the query was submitted (plus a 5s clock-skew grace).
+      const minTime = startAt - 10_000
+      const list = (messages ?? []).filter((m) => m.role === 'assistant' && String(m.text ?? '').trim() !== '' && Number(m.time ?? 0) >= minTime)
+      return list.map((m) => String(m.text).trim())
+    }
+
+    while (Date.now() < deadline) {
+      try {
+        const st = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(8000))
+        const running = st?.running === true
+        if (running) { sawRunning = true; idleStreak = 0 } else idleStreak += 1
+        const ev = await this.sessionEvents(sessionId, 30)
+        const texts = collectAssistantTexts(ev.messages)
+        if (texts.length > 0) lastTexts = texts
+        // Settle only when the session is idle and has stayed idle across two consecutive polls
+        // (avoids returning an interim message between tool calls), and we have at least one reply.
+        const settled = (sawRunning && !running && idleStreak >= 2) || (!sawRunning && !running && idleStreak >= 3 && Date.now() - startAt > 10_000 && lastTexts.length > 0)
+        if (settled && lastTexts.length > 0) {
+          return { reason: 'idle', partial: false, answer: lastTexts.slice(-1).join('\n\n') }
+        }
+        // If input is required (approval/question blocked), return promptly so caller is informed.
+        const pendingKind = st?.pendingInput?.length > 0 ? 'input' : ''
+        if (pendingKind && lastTexts.length > 0 && idleStreak >= 2) {
+          return { reason: 'input-required', partial: true, answer: lastTexts.slice(-1)[0] }
+        }
+      } catch { /* transient observation error; retry on next tick */ }
+      await new Promise((resolve) => setTimeout(resolve, 2500))
+    }
+    return {
+      reason: 'timeout',
+      partial: true,
+      answer: lastTexts.length > 0
+        ? lastTexts.slice(-1)[0]
+        : '（超时前该工作区的收集会话仍在执行工具调用，暂未生成最终回复。已把它的会话 ID 一并返回，稍后可打开该会话查看完整结果，或稍后基于同一工作区继续追问。）',
+    }
+  }
+
+  /**
+   * Workspace query across local machine or a paired remote device.
+   * If peerId/peer is omitted or 'local' or matches this machine, runs locally;
+   * otherwise sends encrypted RPC to the target device so that device creates
+   * the session in ITS matching workspace and collects the materials there.
+   */
+  async workspaceQuery(params = {}) {
+    const peerRef = String(params.peerId ?? params.peer ?? '').trim()
+    const localName = String(this.store.device.name ?? '').toLowerCase()
+    const isLocal = peerRef === '' || peerRef.toLowerCase() === 'local' || peerRef === this.store.device.id || peerRef.toLowerCase() === localName
+    if (isLocal) {
+      return this.collectWorkspaceQuery(params, { requesterName: '本机会话 Agent' })
+    }
+    // Match paired peer by id or by name (case-insensitive exact / prefix).
+    let peer = this.store.peer(peerRef)
+    if (peer === undefined) {
+      const lower = peerRef.toLowerCase()
+      const matches = this.store.peers.filter((p) => String(p.name).toLowerCase().includes(lower))
+      if (matches.length === 1) peer = matches[0]
+    }
+    if (peer === undefined) {
+      throw new Error(`没有找到设备「${peerRef}」。可用设备：本机、${this.store.peers.map((p) => p.name).join('、') || '（暂无已配对设备）'}`)
+    }
+    const timeoutMs = Math.min(Math.max(Number(params.timeoutMs) || 240_000, 15_000), 600_000)
+    return this.call(peer.id, 'workspace.query', { ...params, timeoutMs }, Math.min(timeoutMs + 45_000, 540_000))
+  }
+
+  /** List all workspaces available for query on this machine and online peers. */
+  async workspaceCatalog() {
+    const local = await this.localWorkspaces()
+    const entries = (local.workspaces ?? []).map((w) => ({
+      deviceId: this.store.device.id,
+      deviceName: this.store.device.name ?? '本机',
+      peerRef: 'local',
+      isLocal: true,
+      workspaceId: w.id,
+      workspaceTitle: w.title,
+      path: w.path ?? '',
+      sessionCount: (w.sessions ?? []).length,
+    }))
+    for (const peer of this.store.peers) {
+      if (!peer.online) continue
+      try {
+        const remote = await this.call(peer.id, 'workspaces.list', {}, 8000)
+        for (const w of remote.workspaces ?? []) {
+          entries.push({
+            deviceId: peer.id,
+            deviceName: peer.name,
+            peerRef: peer.id,
+            isLocal: false,
+            workspaceId: w.id,
+            workspaceTitle: w.title,
+            path: w.path ?? '',
+            sessionCount: (w.sessions ?? []).length,
+          })
+        }
+      } catch { /* offline between checks */ }
+    }
+    return { localDeviceId: this.store.device.id, localDeviceName: this.store.device.name, workspaces: entries }
+  }
+
   async handoff(peerId, sessionId, targetWorkspaceId, instruction = '') {
     const local = await this.sessionEvents(sessionId, 40)
     const transcript = local.messages
