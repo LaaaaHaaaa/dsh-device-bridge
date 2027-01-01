@@ -105,13 +105,40 @@ export class PeerServer {
       return
     }
     if (req.method === 'POST' && url.pathname === '/v1/rpc') {
-      const envelope = await readJson(req)
-      const response = await this.bridge.handleEnvelope(envelope, { transport: 'direct' })
-      if (response === undefined) {
-        json(res, 200, { ok: true })
-        return
+      const raw = await readJson(req)
+      // Piggyback mailbox (v1): envelopes arriving in `piggyback` are requests/responses
+      // being carried along a working HTTP connection. Any replies to piggybacked
+      // REQUESTS are returned in this HTTP response's `piggyback` field alongside any
+      // queued outbox items for the caller.
+      const isWrapped = raw !== null && typeof raw === 'object' && raw.v === 1 && raw.envelope !== undefined
+      const envelope = isWrapped ? raw.envelope : raw
+      const immediateReplies = []
+      const senderId = typeof envelope?.from === 'string' ? envelope.from : (typeof raw?.from === 'string' ? raw.from : '')
+
+      if (isWrapped && Array.isArray(raw.piggyback)) {
+        for (const item of raw.piggyback.slice(0, 64)) {
+          try {
+            const reply = await this.bridge.handleEnvelope(item, { transport: 'mailbox' })
+            if (reply !== undefined) immediateReplies.push(reply)
+          } catch { /* ignore duplicate or malformed piggyback item */ }
+        }
       }
-      json(res, 200, response)
+
+      const response = envelope !== null && envelope !== undefined
+        ? await this.bridge.handleEnvelope(envelope, { transport: 'direct' }).catch(() => undefined)
+        : undefined
+
+      // CRITICAL backwards-compatibility rule: ONLY return the `{ v: 1, envelope, piggyback }`
+      // wrapper when the caller SENT a wrapped `{ v: 1, ... }` request. Legacy clients send
+      // bare envelopes and expect a bare envelope back — keep those untouched, and push
+      // any queued outbox items into their next turn or pull cycle.
+      if (isWrapped) {
+        const outbox = senderId !== '' ? this.bridge.drainMailboxOutbox(senderId) : []
+        const combined = [...immediateReplies, ...outbox]
+        json(res, 200, { v: 1, from: this.bridge.store.device.id, envelope: response ?? { ok: true }, piggyback: combined })
+      } else {
+        json(res, 200, response ?? { ok: true })
+      }
       return
     }
     json(res, 404, { ok: false, error: 'unknown peer route' })

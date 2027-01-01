@@ -113,6 +113,8 @@ export class DeviceBridge {
     this.logger = logger
     this.pendingInvites = new Map()
     this.pendingCalls = new Map()
+    this.mailboxOutbox = new Map() // targetPeerId -> envelope[] (requests waiting to be pulled)
+    this.lastOutboxPush = new Map() // targetPeerId -> last direct attempt timestamp
     this.seenEnvelopes = new Map()
     this.pendingPairPolls = new Map()
     /** peerId -> Map<envelope id, receivedAt> for replay rejection. */
@@ -137,6 +139,7 @@ export class DeviceBridge {
     this.relay.start()
     this.p2p.start()
     this.#startHeartbeat()
+    this.#startMailboxPoller()
     void this.provider.refresh(true).catch(() => {})
     this.providerTimer = setInterval(() => void this.provider.refresh().catch(() => {}), 600_000)
     this.providerTimer.unref?.()
@@ -149,6 +152,7 @@ export class DeviceBridge {
     this.fuseTimer = null
     if (this.providerTimer) clearInterval(this.providerTimer)
     this.providerTimer = null
+    if (this.mailboxTimer !== null) { clearInterval(this.mailboxTimer); this.mailboxTimer = null }
     this.relay.stop()
     this.p2p.stop()
     await this.peerServer.stop()
@@ -690,7 +694,7 @@ export class DeviceBridge {
    * direct, self-hosted relay) so `p2p.offer` never recurses back into the P2P
    * data channel it is trying to establish.
    */
-  async sendSignal(peerId, method, params = {}, timeoutMs = 25_000) {
+  async sendSignal(peerId, method, params = {}, timeoutMs = 15_000) {
     const peer = this.store.peer(peerId)
     if (peer === undefined) throw new Error('设备未配对')
     const key = this.#keyOf(peer)
@@ -706,37 +710,190 @@ export class DeviceBridge {
       const clean = String(address ?? '').replace(/\/+$/, '')
       if (clean !== '' && !candidates.includes(clean)) candidates.push(clean)
     }
-    for (const address of candidates) {
-      try {
-        const response = await fetch(`${address}/v1/rpc`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(request),
-          signal: AbortSignal.timeout(Math.min(timeoutMs, 12_000)),
-        })
-        if (!response.ok) continue
-        const envelope = await response.json()
-        const body = openEnvelope(envelope, key)
-        if (body.kind !== 'response' || body.rpcId !== rpcId) continue
-        if (body.ok !== true) {
-          const err = new Error(body.error ?? 'remote call failed')
-          if (body.code) err.code = body.code
-          if (Array.isArray(body.activity)) err.activity = body.activity
-          throw err
-        }
-        return body.result
-      } catch (error) {
-        // A well-formed remote refusal is final; do not replay signaling on
-        // another transport or retry loop. Network errors still try next URL.
-        if (error instanceof Error && error.message !== 'fetch failed' && error.name !== 'TimeoutError' && error.name !== 'AbortError' && !/ECONN|ENOTFOUND|EHOST/.test(error.message)) {
-          throw error
+    // Deliver signaling via BOTH direct HTTP race AND reverse mailbox queue at the same
+    // time (whichever reaches the peer first delivers the SDP; duplicate offers are ignored
+    // by `p2p.handleOffer` when a channel for the same offer arrives). Avoid duplicate offers
+    // by tagging the mailbox item as the same envelope — `handleEnvelope` dedupes by envelope.id.
+    const mailboxPromise = this.deliverViaMailbox(peer, key, rpcId, request, timeoutMs).catch(() => undefined)
+    const attempts = candidates.map(async (address) => {
+      const response = await fetch(`${address}/v1/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(request),
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 2500)),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const envelope = await response.json()
+      const rbody = openEnvelope(envelope, key)
+      if (rbody.kind !== 'response' || rbody.rpcId !== rpcId) throw new Error('mismatch')
+      if (rbody.ok !== true) {
+        const err = new Error(rbody.error ?? 'remote call failed')
+        if (rbody.code) err.code = rbody.code
+        throw err
+      }
+      return rbody.result
+    })
+    try {
+      return await Promise.any([...attempts, this.getMailboxResult(peer, rpcId, mailboxPromise)])
+    } catch {
+      if (this.relay.url !== '') return this.callViaRelay(peer, key, rpcId, request, timeoutMs)
+      throw new Error('P2P 信令正在通过反向通道重试中，请稍候')
+    }
+  }
+
+  async getMailboxResult(_peer, _rpcId, promise) {
+    const val = await promise
+    if (val === undefined || val === null) throw new Error('mailbox-empty')
+    return val
+  }
+
+  /** Drain up to 32 queued envelopes waiting for targetPeerId to pull via mailbox. */
+  drainMailboxOutbox(peerId) {
+    const queue = this.mailboxOutbox.get(peerId)
+    if (!Array.isArray(queue) || queue.length === 0) return []
+    return queue.splice(0, 32)
+  }
+
+  /**
+   * Mailbox poller — solves ONE-WAY HTTP reachability:
+   * When PC-A cannot open a TCP connection to PC-B (e.g. Windows firewall blocks
+   * inbound 51888), PC-B CAN still connect to PC-A. Every 1.5s, this machine asks
+   * reachable peers "do you have mail for me?" over outbound HTTP POSTs; the peer
+   * answers in the HTTP response body with envelopes addressed to us (`to === us`).
+   * We execute them locally and POST any resulting response envelopes straight
+   * back to the address that worked.
+   */
+  #startMailboxPoller() {
+    if (this.mailboxTimer != null) return
+    this.mailboxTimer = setInterval(() => void this.#pollMailboxes(), 1500)
+    this.mailboxTimer.unref?.()
+    void this.#pollMailboxes()
+  }
+
+  #sealPingEnvelope(peer) {
+    try {
+      const key = this.#keyOf(peer)
+      return sealEnvelope({
+        from: this.store.device.id,
+        to: peer.id,
+        key,
+        body: { kind: 'request', rpcId: randomUUID(), method: 'ping', params: {} },
+      })
+    } catch { return null }
+  }
+
+  async #mailboxFetch(baseAddress, envelope, piggyback = [], timeoutMs = 2500) {
+    const response = await fetch(`${baseAddress}/v1/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ v: 1, from: this.store.device.id, envelope, piggyback }),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const raw = await response.json()
+    const list = []
+    if (raw !== null && typeof raw === 'object' && raw.v === 1) {
+      if (raw.envelope && typeof raw.envelope.id === 'string') list.push(raw.envelope)
+      if (Array.isArray(raw.piggyback)) list.push(...raw.piggyback.slice(0, 64))
+    } else if (raw && typeof raw.id === 'string') {
+      list.push(raw)
+    }
+    return list
+  }
+
+  async #handleInboundEnvelope(env, transport = 'mailbox') {
+    try {
+      const reply = await this.handleEnvelope(env, { transport })
+      return reply ?? null
+    } catch {
+      return null
+    }
+  }
+
+  async #pollMailboxes() {
+    if (this.mailboxPolling) return
+    this.mailboxPolling = true
+    try {
+      for (const peer of this.store.peers) {
+        const p2pOpen = this.p2p.isOpen(peer.id)
+        const myQueueForPeer = this.mailboxOutbox.get(peer.id)?.length ?? 0
+        // When P2P is open and nothing is queued and relay configured, slow down mailbox check.
+        if (p2pOpen && myQueueForPeer === 0) continue
+        const envelope = this.#sealPingEnvelope(peer)
+        if (envelope === null) continue
+        const addresses = (peer.addresses ?? []).map((a) => String(a).replace(/\/+$/, '')).filter(Boolean)
+        for (const address of addresses) {
+          try {
+            const envelopes = await this.#mailboxFetch(address, envelope, [], 2000)
+            const toSendBack = []
+            for (const item of envelopes) {
+              const reply = await this.#handleInboundEnvelope(item, 'mailbox')
+              if (reply !== null) toSendBack.push(reply)
+            }
+            if (toSendBack.length > 0) {
+              await this.#mailboxFetch(address, this.#sealPingEnvelope(peer), toSendBack, 2500).catch(() => {})
+            }
+            this.store.touchPeer(peer.id, { lastSeenAt: Date.now() })
+            if (!this.p2p.isOpen(peer.id) && this.p2p.state(peer.id) !== 'connecting') this.p2p.maybeInitiate(peer.id)
+            break
+          } catch { /* address unreachable from this side; try next */ }
         }
       }
+    } finally {
+      this.mailboxPolling = false
     }
-    if (this.relay.url !== '') {
-      return this.callViaRelay(peer, key, rpcId, request, timeoutMs)
+  }
+
+  deliverViaMailbox(peer, key, rpcId, envelope, timeoutMs) {
+    const pid = peer.id
+    if (!this.mailboxOutbox.has(pid)) this.mailboxOutbox.set(pid, [])
+    const queue = this.mailboxOutbox.get(pid)
+    // Avoid queueing the exact same envelope object twice
+    if (!queue.some((e) => e.id === envelope.id)) {
+      if (queue.length > 80) queue.shift()
+      queue.push(envelope)
     }
-    throw new Error('无法发送 P2P 信令：服务商/直连地址与中转均不可达')
+
+    const promise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingCalls.has(rpcId)) {
+          this.pendingCalls.delete(rpcId)
+          reject(new Error(`「${peer.name}」暂未回应（正在通过反向信箱投递）`))
+        }
+      }, timeoutMs)
+      timer.unref?.()
+      if (!this.pendingCalls.has(rpcId)) {
+        this.pendingCalls.set(rpcId, {
+          resolve: (value) => { clearTimeout(timer); this.pendingCalls.delete(rpcId); resolve(value) },
+          reject: (error) => { clearTimeout(timer); this.pendingCalls.delete(rpcId); reject(error) },
+        })
+      }
+    })
+
+    void this.#kickImmediatePush(peer, envelope)
+    return promise
+  }
+
+  async #kickImmediatePush(peer, envelope) {
+    const addresses = (peer.addresses ?? []).map((a) => String(a).replace(/\/+$/, '')).filter(Boolean)
+    await Promise.allSettled(addresses.map(async (address) => {
+      try {
+        const items = await this.#mailboxFetch(address, envelope, [], 2500)
+        const queue = this.mailboxOutbox.get(peer.id)
+        if (queue) {
+          const idx = queue.findIndex((e) => e.id === envelope.id)
+          if (idx >= 0) queue.splice(idx, 1)
+        }
+        const replies = []
+        for (const item of items) {
+          const r = await this.#handleInboundEnvelope(item, 'direct')
+          if (r !== null) replies.push(r)
+        }
+        if (replies.length > 0) {
+          await this.#mailboxFetch(address, this.#sealPingEnvelope(peer), replies, 2500).catch(() => {})
+        }
+      } catch { /* peer TCP unreachable from here */ }
+    }))
   }
 
   async callViaRelay(peer, key, rpcId, request, timeoutMs) {
@@ -817,53 +974,53 @@ export class DeviceBridge {
     for (const address of peer.addresses ?? []) push(address, 'direct')
     const isProvider = (address) => address === this.store.settings.providerUrl || this.providerUrls.includes(address)
     // Non-idempotent calls (like workspace.query which creates a session on the peer)
-    // must NEVER be replayed to another candidate URL after a request timeout, or the
-    // same question would spawn duplicate research sessions.
+    // are only sent to ONE best candidate (never raced to multiple machines).
     const nonIdempotent = method === 'workspace.query' || method === 'sessions.prompt' || method === 'sessions.create'
-    const perHttpTimeout = method === 'workspace.query' ? timeoutMs + 30_000 : Math.min(timeoutMs, 25_000)
-    for (const candidate of candidates) {
-      let envelope = null
-      try {
-        const response = await fetch(`${candidate.address}/v1/rpc`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(request),
-          signal: AbortSignal.timeout(perHttpTimeout),
-        })
-        if (!response.ok) {
-          if (response.status >= 400 && response.status < 500) continue
-          continue
-        }
-        envelope = await response.json()
-      } catch (error) {
-        const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError'
-        if (nonIdempotent && isTimeout) throw error
-        continue
-      }
-      let body
-      try {
-        body = openEnvelope(envelope, key)
-      } catch {
-        continue
-      }
-      if (body.kind !== 'response' || body.rpcId !== rpcId) continue
-      this.store.touchPeer(peer.id, { transport: isProvider(candidate.address) ? 'provider' : 'direct' })
-      // A well-formed remote refusal is final: never replay a side-effecting
-      // request over the relay just because the peer answered "no".
-      if (body.ok !== true) {
-          const err = new Error(body.error ?? 'remote call failed')
-          if (body.code) err.code = body.code
-          if (Array.isArray(body.activity)) err.activity = body.activity
-          throw err
-        }
-      return body.result
+    const perAddressTimeout = method === 'workspace.query' ? timeoutMs + 30_000 : Math.min(timeoutMs, 4000)
+
+    const parseReply = async (candidate) => {
+      const response = await fetch(`${candidate.address}/v1/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(request),
+        signal: AbortSignal.timeout(perAddressTimeout),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const envelope = await response.json()
+      const rbody = openEnvelope(envelope, key)
+      if (rbody.kind !== 'response' || rbody.rpcId !== rpcId) throw new Error('rpc-id-mismatch')
+      return { address: candidate.address, rbody }
     }
 
-    // Final fallback: relay long-poll.
-    if (this.relay.url === '') {
-      throw new Error(`无法连接「${peer.name}」：P2P 未建立，服务商/局域网地址不可达`)
+    let resolvedHttp = null
+    if (nonIdempotent && candidates.length > 0) {
+      try { resolvedHttp = await parseReply(candidates[0]) } catch { resolvedHttp = null }
+    } else if (candidates.length > 0) {
+      // Parallel race: fastest reachable HTTP endpoint wins (no head-of-line blocking on dead IPs).
+      try { resolvedHttp = await Promise.any(candidates.map(parseReply)) } catch { resolvedHttp = null }
     }
-    return this.callViaRelay(peer, key, rpcId, request, timeoutMs)
+
+    if (resolvedHttp !== null) {
+      const { address, rbody } = resolvedHttp
+      this.store.touchPeer(peer.id, { transport: isProvider(address) ? 'provider' : 'direct' })
+      if (rbody.ok !== true) {
+        const err = new Error(rbody.error ?? 'remote call failed')
+        if (rbody.code) err.code = rbody.code
+        if (Array.isArray(rbody.activity)) err.activity = rbody.activity
+        throw err
+      }
+      return rbody.result
+    }
+
+    // Reverse mailbox fallback (one-way reachability — e.g. Windows firewall blocks inbound TCP to peer).
+    // Queue for the peer to pull over its outbound HTTP connection to us, racing against relay if set.
+    // Handle non-idempotent calls by preferring mailbox result cleanly.
+    const mailboxP = this.deliverViaMailbox(peer, key, rpcId, request, timeoutMs)
+    if (this.relay.url !== '') {
+      // Register pendingCalls once for relay too — deliverViaMailbox already registered it; race on the same promise map.
+      void this.relay.sendEnvelope(request).catch(() => {})
+    }
+    return mailboxP
   }
 
   /** Handle one inbound envelope; returns an envelope to send back when needed. */

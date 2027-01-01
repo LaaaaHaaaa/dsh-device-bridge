@@ -249,6 +249,7 @@ window.__ModuleLoader__.load({
       connDescDirect: 'LAN / HTTP direct connection',
       connDescTunnel: 'Provider tunnel channel',
       connDescRelay: 'Forwarded through self-hosted relay server',
+      reconnectingPeer: 'Connecting to this computer…',
       queryDone: 'Collected materials from "{name}"',
       providerCardTitle: 'Service provider & transport',
       provTabAuto: 'Auto',
@@ -569,6 +570,7 @@ window.__ModuleLoader__.load({
       connDescDirect: '局域网 / IP 直连通道',
       connDescTunnel: '通过服务商隧道通道连接',
       connDescRelay: '通过中转服务器转发连接',
+      reconnectingPeer: '正在连接该电脑…',
       queryDone: '已从「{name}」收集到资料',
       providerCardTitle: '服务商与传输',
       provTabAuto: '自动',
@@ -1215,21 +1217,19 @@ window.__ModuleLoader__.load({
         ? `${tone.desc}${showLatency ? ` · ${Math.round(latencyMs)} ms` : ''}`
         : t('offline')
 
+      // Compact badge designed to sit right NEXT to the computer name (e.g. "GoodLuck P2P").
+      // For P2P show clean uppercase 'P2P' badge; Tailscale shows 'Tailscale', etc.
       return h('span', {
         title,
         'aria-label': title,
-        style: { display: 'inline-flex', alignItems: 'center', gap: 4, flex: '0 0 auto', fontSize: 10, lineHeight: '15px', whiteSpace: 'nowrap', paddingRight: 2 },
-      },
-        showLatency ? h('span', { style: { color: 'var(--dsw-alias-label-tertiary,#8b949e)', fontVariantNumeric: 'tabular-nums' } }, `${Math.round(latencyMs)} ms`) : null,
-        h('span', {
-          style: {
-            display: 'inline-flex', alignItems: 'center', height: 16, padding: '0 5px', borderRadius: 4,
-            fontSize: 9.5, fontWeight: 600, letterSpacing: '.2px',
-            color: tone.color,
-            background: isOn ? tone.bg : 'var(--dsw-alias-bg-layer-2,rgba(128,128,128,.12))',
-          },
-        }, tone.label),
-      )
+        style: {
+          display: 'inline-flex', alignItems: 'center', flex: '0 0 auto', height: 16, padding: '0 5px',
+          borderRadius: 4, fontSize: 10, fontWeight: 600, letterSpacing: '.3px', lineHeight: '16px',
+          color: tone.color,
+          background: isOn ? tone.bg : 'var(--dsw-alias-bg-layer-2,rgba(128,128,128,.12))',
+          whiteSpace: 'nowrap',
+        },
+      }, mode === 'p2p' ? 'P2P' : tone.label)
     }
 
     function DeviceGlyph({ size = 15 }) {
@@ -2519,7 +2519,7 @@ window.__ModuleLoader__.load({
                       rows.push(h('div', {
                         key: `${deviceKey}:empty`,
                         style: { padding: '8px 6px 10px 20px', fontSize: 12, color: 'var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, #5b6573))' },
-                      }, group.error === '' ? t('emptyWorkspaces') : group.error))
+                      }, group.error === '' ? t('emptyWorkspaces') : (isPeerOnline ? t('reconnectingPeer') : t('offline'))))
                     }
                     if (group.loose.length > 0) {
                       // Do not pass `sessions` on the loose object: renderWorkspaceEntry
@@ -2545,10 +2545,14 @@ window.__ModuleLoader__.load({
                       h('span', { style: { color: 'var(--dsw-alias-label-primary,var(--dsw-alias-label-secondary,#5b6573))', display: 'inline-flex', flex: '0 0 auto', width: 16, justifyContent: 'center' } },
                         h(PlatformGlyph, { platform: group.peer === 'local' ? (status?.device?.platform ?? '') : (peerInfo?.platform ?? group.device?.platform ?? ''), size: 14 }),
                       ),
-                      h('span', { style: { fontWeight: 600, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, group.device?.name ?? t('unknown')),
+                      h('span', { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 } }, group.device?.name ?? t('unknown')),
                       group.peer === 'local'
-                        ? h('span', { style: { ...S.pill, height: 18, fontSize: 10, color: 'var(--dsw-alias-state-success-primary,#16a34a)', borderColor: 'transparent', background: 'rgba(22,163,74,.1)' } }, t('local'))
+                        ? h('span', { style: { fontSize: 11, fontWeight: 500, color: '#16a34a', flex: '0 0 auto', marginLeft: 4 } }, t('local'))
                         : h(ConnectionBadge, { mode: peerInfo?.activeTransport ?? 'unknown', latencyMs: peerInfo?.latencyMs, online: isPeerOnline, t }),
+                      h('span', { style: { flex: 1, minWidth: 4 } }),
+                      group.peer !== 'local' && isPeerOnline && peerInfo?.latencyMs !== undefined && peerInfo?.latencyMs !== null
+                        ? h('span', { style: { fontSize: 10.5, color: 'var(--dsw-alias-label-tertiary,#8b949e)', fontVariantNumeric: 'tabular-nums', flex: '0 0 auto' } }, `${Math.round(peerInfo.latencyMs)} ms`)
+                        : null,
                       h('button', {
                         type: 'button', className: 'dsb-icon-button', title: t('newSession'), 'aria-label': t('newSession'),
                         onClick: (event) => {
