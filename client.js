@@ -1193,27 +1193,31 @@ window.__ModuleLoader__.load({
       }, h('path', { d: 'M9 5l7 7-7 7', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' }))
     }
 
-    function PinGlyph({ filled = false, size = 13 }) {
+    function PinGlyph({ filled = false, size = 14 }) {
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true, style: { display: 'block' } },
-        h('path', {
-          d: 'M9 4h6l-1 6 3 2v2H7v-2l3-2z M12 14v6',
-          fill: filled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
-        }))
+        h('g', { transform: 'rotate(32 12 12)' },
+          h('path', {
+            d: 'M9 4h6 M10 4v5.2c0 1.1-.45 2.1-1.25 2.8L6.8 14h10.4l-1.95-2c-.8-.7-1.25-1.7-1.25-2.8V4 M12 14v6',
+            fill: filled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
+          }),
+        ),
+      )
     }
 
-    function StarGlyph({ filled = false, size = 13 }) {
+    function StarGlyph({ filled = false, size = 14 }) {
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true, style: { display: 'block' } },
         h('path', {
-          d: 'M12 3.5l2.6 5.3 5.9.8-4.3 4.1 1 5.8L12 16.8l-5.2 2.7 1-5.8-4.3-4.1 5.9-.8z',
-          fill: filled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinejoin: 'round',
-        }))
+          d: 'M11.52 2.3a.54.54 0 0 1 .96 0l2.31 4.68a2.12 2.12 0 0 0 1.6 1.16l5.16.75a.54.54 0 0 1 .3.91l-3.74 3.64a2.12 2.12 0 0 0-.61 1.88l.88 5.14a.54.54 0 0 1-.78.56l-4.62-2.43a2.12 2.12 0 0 0-1.97 0l-4.62 2.43a.54.54 0 0 1-.77-.56l.88-5.14a2.12 2.12 0 0 0-.61-1.88L2.16 9.8a.54.54 0 0 1 .3-.91l5.16-.75a2.12 2.12 0 0 0 1.6-1.16z',
+          fill: filled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
+        }),
+      )
     }
 
     function MoreGlyph({ size = 15 }) {
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true, style: { display: 'block' } },
-        h('circle', { cx: 5.5, cy: 12, r: 1.6, fill: 'currentColor' }),
-        h('circle', { cx: 12, cy: 12, r: 1.6, fill: 'currentColor' }),
-        h('circle', { cx: 18.5, cy: 12, r: 1.6, fill: 'currentColor' }),
+        h('circle', { cx: 5.5, cy: 12, r: 1.35, fill: 'currentColor' }),
+        h('circle', { cx: 12, cy: 12, r: 1.35, fill: 'currentColor' }),
+        h('circle', { cx: 18.5, cy: 12, r: 1.35, fill: 'currentColor' }),
       )
     }
 
@@ -1228,10 +1232,8 @@ window.__ModuleLoader__.load({
 
     function ArchiveGlyph({ size = 14 }) {
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true, style: { display: 'block' } },
-        h('path', {
-          d: 'M4 4.5h16v4H4z M5.5 8.5v10h13v-10 M10 12h4',
-          fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
-        }),
+        h('rect', { x: '3.5', y: '4', width: '17', height: '4.5', rx: '1.2', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 }),
+        h('path', { d: 'M5 8.5V18a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5 M10 12.5h4', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }),
       )
     }
 
@@ -1314,19 +1316,14 @@ window.__ModuleLoader__.load({
 .dsb-tag[data-tone="warning"]{color:var(--dsw-alias-state-warn-primary,#9a6700);background:var(--dsw-alias-state-warn-bg,rgba(217,119,6,.12))}
 .dsb-tag[data-tone="error"]{color:var(--dsw-alias-state-error-primary,#cf222e);background:var(--dsw-alias-state-error-bg,rgba(207,34,46,.1))}
 .dsb-tag[data-tone="running"]{color:var(--dsw-alias-state-business-primary,#2f6fed);background:var(--dsw-alias-state-business-bg,rgba(47,111,237,.1))}
-.dsb-time{flex:0 0 auto;font-size:10.5px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary,#5b6573))}
-.dsb-session{position:relative}
-.dsb-meta{display:inline-flex;align-items:center;gap:5px;flex:none;padding-right:4px}
-.dsb-session-actions{display:inline-flex;align-items:center;gap:0;flex:none;padding-right:4px}
-/* Active toggles (favorited / pinned) stay visible at rest so their state is
-   readable at a glance. At rest, inactive buttons stay hidden and show the
-   relative time in the trailing meta instead. */
-.dsb-action-btn[data-on="true"]{display:inline-flex}
-.dsb-action-btn[data-on="true"] .dsb-pin-mark,
-.dsb-action-btn[data-on="true"]{color:var(--dsw-alias-label-secondary,#5b6573)}
-.dsb-action-btn[data-on="true"]:first-child{color:var(--dsw-alias-state-warn-primary,#d97706)}
-.dsb-action-btn:last-child[data-on="true"]{color:var(--dsw-alias-state-business-primary,#2f6fed)}
-.dsb-action-btn{display:none}
+.dsb-time{flex:0 0 auto;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary,#8b949e));font-variant-numeric:tabular-nums;opacity:.85}
+.dsb-session{position:relative;padding-left:2px;padding-right:2px}
+.dsb-meta{display:inline-flex;align-items:center;gap:5px;flex:none;padding-right:6px}
+.dsb-session-actions{display:inline-flex;align-items:center;gap:1px;flex:none;padding-right:4px}
+.dsb-action-btn{appearance:none;border:none;background:transparent;width:22px;height:24px;border-radius:5px;display:none;align-items:center;justify-content:center;padding:0;color:var(--dsw-alias-label-tertiary,rgba(176,182,192,.8));cursor:pointer;transition:background .12s ease,color .12s ease}
+.dsb-action-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.1));color:var(--dsw-alias-label-primary,#1f2328)}
+.dsb-action-btn[data-on="true"]{display:inline-flex;color:var(--dsw-alias-label-secondary,rgba(225,229,236,.92))}
+.dsb-action-btn[data-on="true"]:hover{color:var(--dsw-alias-label-primary,#fff)}
 @media(hover:hover){
   .dsb-row-wrap.dsb-session-wrap:hover .dsb-meta,
   .dsb-row-wrap.dsb-session-wrap:focus-within .dsb-meta{display:none}
@@ -1335,10 +1332,11 @@ window.__ModuleLoader__.load({
 }
 @media(hover:none){
   .dsb-action-btn{display:inline-flex}
-}}
-.dsb-pin-mark{width:14px;height:14px;display:inline-flex;color:var(--dsw-alias-state-business-primary,#2f6fed);flex:none}
-.dsb-pin-mark svg{width:14px;height:14px}
-.dsb-fav-star{display:inline-flex;flex:none;color:var(--dsw-alias-state-warn-primary,#d97706)}
+  .dsb-meta{display:none}
+}
+.dsb-pin-mark{width:13px;height:13px;display:inline-flex;color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary,#8b949e));flex:none}
+.dsb-pin-mark svg{width:13px;height:13px}
+.dsb-fav-star{display:inline-flex;flex:none;color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary,#8b949e))}
 .dsb-fav-star svg{width:13px;height:13px}
 .dsb-section-band{display:flex;align-items:center;gap:5px;height:30px;margin-top:6px;padding:0 6px;border-radius:6px;cursor:pointer;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary,#5b6573));font-size:12px;font-weight:500}
 .dsb-section-band:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2,#eef1f5));color:var(--dsw-alias-label-secondary,#5b6573)}
@@ -2000,9 +1998,9 @@ window.__ModuleLoader__.load({
         // and clickable with one tap in either state.
         const favLabel = session.favorite ? t('unfavorite') : t('favorite')
         const pinLabel = session.pinned ? t('unpin') : t('pin')
-        const actionButton = (label, onClick, icon, pressed) => h('button', {
+        const actionButton = (label, onClick, icon, pressed, optional = false) => h('button', {
           type: 'button',
-          className: 'dsb-menu-btn dsb-action-btn',
+          className: 'dsb-action-btn',
           title: label,
           'aria-label': `${label} ${title}`,
           'aria-pressed': pressed ? 'true' : 'false',
@@ -2050,13 +2048,13 @@ window.__ModuleLoader__.load({
         ),
         ),
         h('span', { className: 'dsb-session-actions' },
-          actionButton(favLabel, () => toggleFavorite(group.peer, session), h(StarGlyph, { filled: session.favorite, size: 14 }), session.favorite),
-          actionButton(t('sessionMenu'), onMore, h(MoreGlyph, { size: 15 })),
+          actionButton(favLabel, () => toggleFavorite(group.peer, session), h(StarGlyph, { filled: session.favorite, size: 14 }), session.favorite, false),
+          actionButton(t('sessionMenu'), onMore, h(MoreGlyph, { size: 15 }), false, true),
           actionButton(session.archived ? t('unarchive') : t('archive'), () => {
             if (session.archived) return unarchiveSession(group, session)
             return archiveSession(group, session, { ...session, ...facts })
-          }, h(ArchiveGlyph, { size: 14 })),
-          actionButton(pinLabel, () => togglePinSession(group, session, { ...session, ...facts }).catch(() => {}), h(PinGlyph, { filled: session.pinned, size: 14 }), session.pinned),
+          }, h(ArchiveGlyph, { size: 14 }), false, true),
+          actionButton(pinLabel, () => togglePinSession(group, session, { ...session, ...facts }).catch(() => {}), h(PinGlyph, { filled: session.pinned, size: 14 }), session.pinned, false),
         ),
         )
       }
