@@ -12,8 +12,8 @@
  */
 
 const P2P_CHANNEL = 'dsh-device-bridge'
-const ICE_TIMEOUT_MS = 5_000
-const OPEN_TIMEOUT_MS = 15_000
+const ICE_TIMEOUT_MS = 1_000
+const OPEN_TIMEOUT_MS = 12_000
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -55,10 +55,11 @@ export class P2PManager {
   iceServers() {
     const settings = this.store.settings
     const servers = []
-    const stun = Array.isArray(settings.stunUrls) && settings.stunUrls.length > 0
-      ? settings.stunUrls
-      : ['stun:stun.l.google.com:19302', 'stun:stun.qq.com:3478']
-    for (const urls of stun) servers.push({ urls })
+    let stun = Array.isArray(settings.stunUrls) && settings.stunUrls.length > 0
+      ? settings.stunUrls.filter((u) => !String(u).includes('google.com'))
+      : []
+    if (stun.length === 0) stun = ['stun:stun.qq.com:3478', 'stun:stun.mi.com:3478']
+    for (const url of stun) servers.push({ urls: url })
     if (typeof settings.turnUrl === 'string' && settings.turnUrl !== '') {
       servers.push({
         urls: settings.turnUrl,
@@ -144,7 +145,16 @@ export class P2PManager {
     try {
       const offer = await pc.createOffer()
       await pc.setLocalDescription(offer)
-      await waitFor(() => pc.iceGatheringState === 'complete', ICE_TIMEOUT_MS)
+      // Bounded ICE gathering: never block 5s on slow STUN replies. Once we have host candidates
+      // (including Tailscale 100.x virtual LAN addresses) or one srflx candidate, proceed quickly.
+      const iceStart = Date.now()
+      while (pc.iceGatheringState !== 'complete' && Date.now() - iceStart < ICE_TIMEOUT_MS) {
+        const sdp = pc.localDescription?.sdp ?? ''
+        const hostCount = (sdp.match(/typ host /g) ?? []).length
+        const hasTailscaleHost = sdp.includes(' 100.') && hostCount >= 2
+        if (hostCount >= 2 || (hasTailscaleHost && sdp.includes('typ srflx'))) break
+        await sleep(40)
+      }
       const local = pc.localDescription
       // Call ONLY the signaling RPC over the current non-P2P transport so this
       // initial offer never loops back into `this.p2p.request()` recursively.
@@ -173,7 +183,16 @@ export class P2PManager {
       await pc.setRemoteDescription(new this.werift.RTCSessionDescription(params.sdp))
       const answer = await pc.createAnswer()
       await pc.setLocalDescription(answer)
-      await waitFor(() => pc.iceGatheringState === 'complete', ICE_TIMEOUT_MS)
+      // Bounded ICE gathering: never block 5s on slow STUN replies. Once we have host candidates
+      // (including Tailscale 100.x virtual LAN addresses) or one srflx candidate, proceed quickly.
+      const iceStart = Date.now()
+      while (pc.iceGatheringState !== 'complete' && Date.now() - iceStart < ICE_TIMEOUT_MS) {
+        const sdp = pc.localDescription?.sdp ?? ''
+        const hostCount = (sdp.match(/typ host /g) ?? []).length
+        const hasTailscaleHost = sdp.includes(' 100.') && hostCount >= 2
+        if (hostCount >= 2 || (hasTailscaleHost && sdp.includes('typ srflx'))) break
+        await sleep(40)
+      }
       return { sdp: pc.localDescription }
     } catch (error) {
       try { await pc.close() } catch { /* ignore */ }

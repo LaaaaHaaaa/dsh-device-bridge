@@ -27,7 +27,7 @@ const DEFAULT_SETTINGS = {
   fileIgnore: ['.git', 'node_modules', '.DS_Store', 'dist', 'build', '.next', 'target', '.venv', '__pycache__'],
   maxPullBytes: 128 * 1024 * 1024,
   maxPullFiles: 4000,
-  stunUrls: ['stun:stun.l.google.com:19302', 'stun:stun.qq.com:3478'],
+  stunUrls: ['stun:stun.qq.com:3478', 'stun:stun.mi.com:3478'],
   turnUrl: '',
   turnUsername: '',
   turnCredential: '',

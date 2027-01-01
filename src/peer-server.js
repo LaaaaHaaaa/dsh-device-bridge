@@ -54,17 +54,30 @@ export class PeerServer {
 
   async start(preferredPort) {
     if (this.server !== null) return this.port
+    const failures = []
     for (let offset = 0; offset < 24; offset += 1) {
       const port = preferredPort + offset
       try {
-        await this.#listen(port)
-        this.port = port
-        return port
+        const actual = await this.#listen(port)
+        this.port = actual
+        return actual
       } catch (error) {
-        if (error?.code !== 'EADDRINUSE') throw error
+        // EADDRINUSE is expected when another DSH instance is still alive.
+        // EACCES also happens on Windows when Hyper-V/WSL reserves the whole
+        // range — keep probing instead of giving up on the first refusal.
+        failures.push(error?.code ?? error?.message ?? 'unknown')
       }
     }
-    throw new Error(`no free peer port near ${preferredPort}`)
+    // Preferred window is unusable: let the OS pick any free port. The port is
+    // persisted by the caller (bridge.start) and shared during pairing.
+    try {
+      const actual = await this.#listen(0)
+      this.port = actual
+      return actual
+    } catch (error) {
+      failures.push(error?.code ?? error?.message ?? 'unknown')
+    }
+    throw new Error(`no free peer port near ${preferredPort} (${failures.slice(0, 6).join(', ')})`)
   }
 
   #listen(port) {
@@ -79,7 +92,8 @@ export class PeerServer {
       server.listen(port, '0.0.0.0', () => {
         server.off('error', reject)
         this.server = server
-        resolve()
+        const actual = server.address()?.port
+        resolve(typeof actual === 'number' ? actual : port)
       })
     })
   }
@@ -111,6 +125,11 @@ export class PeerServer {
       // REQUESTS are returned in this HTTP response's `piggyback` field alongside any
       // queued outbox items for the caller.
       const isWrapped = raw !== null && typeof raw === 'object' && raw.v === 1 && raw.envelope !== undefined
+      this.bridge.noteInbound?.({
+        wrapped: isWrapped,
+        piggyback: Array.isArray(raw?.piggyback) ? raw.piggyback.length : 0,
+        path: 'rpc',
+      })
       const envelope = isWrapped ? raw.envelope : raw
       const immediateReplies = []
       const senderId = typeof envelope?.from === 'string' ? envelope.from : (typeof raw?.from === 'string' ? raw.from : '')
