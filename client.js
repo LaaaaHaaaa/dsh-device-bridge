@@ -1414,30 +1414,52 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      // Generation guard discards slow stale responses when a newer refresh already finished.
+      const groupsGenRef = useRef(0)
       const refreshGroups = useCallback(async (snapshot) => {
         if (snapshot === null) return
-        const next = []
-        try {
-          const local = await api('workspaces?peer=local')
-          next.push({ peer: 'local', device: local.device, workspaces: local.workspaces ?? [], loose: local.loose ?? [], error: '' })
-        } catch (failure) {
-          next.push({ peer: 'local', device: snapshot.device, workspaces: [], loose: [], error: String(failure?.message ?? failure) })
-        }
-        setGroups([...next])
-        for (const peer of snapshot.peers ?? []) {
-          if (!peer.online) {
-            next.push({ peer: peer.id, device: peer, workspaces: [], loose: [], error: t('offline') })
-            setGroups([...next])
-            continue
+        const gen = ++groupsGenRef.current
+        const peers = Array.isArray(snapshot.peers) ? snapshot.peers : []
+        const tasks = [
+          api('workspaces?peer=local')
+            .then((data) => ({ peer: 'local', device: data.device, workspaces: data.workspaces ?? [], loose: data.loose ?? [], error: '' }))
+            .catch((failure) => ({ peer: 'local', __failed: true, error: String(failure?.message ?? failure) })),
+          ...peers.map((peer) => {
+            if (!peer.online) return Promise.resolve({ peer: peer.id, device: peer, __offline: true })
+            return api(`workspaces?peer=${encodeURIComponent(peer.id)}`)
+              .then((remote) => ({ peer: peer.id, device: { ...peer, ...(remote.device ?? {}) }, workspaces: remote.workspaces ?? [], loose: remote.loose ?? [], error: '' }))
+              .catch((failure) => ({ peer: peer.id, device: peer, __failed: true, error: String(failure?.message ?? failure) }))
+          }),
+        ]
+        // Fetch ALL devices in parallel and apply ONE atomic state update — never clear
+        // a peer's tree in between polls (which used to unmount/remount GoodLuck every 10s).
+        const settled = await Promise.all(tasks)
+        if (gen !== groupsGenRef.current) return
+
+        setGroups((current) => {
+          const prevByPeer = new Map(current.map((g) => [g.peer, g]))
+          const next = []
+          for (const item of settled) {
+            const prev = prevByPeer.get(item.peer)
+            if (item.__offline || item.__failed) {
+              // Preserve last known workspaces on transient offline/failure so UI never blinks empty.
+              if (prev !== undefined) next.push({ ...prev, device: { ...prev.device, ...(item.device ?? {}), online: item.__offline ? false : prev.device?.online } })
+              else next.push({ peer: item.peer, device: item.device ?? snapshot.device, workspaces: [], loose: [], error: item.error ?? t('offline') })
+              continue
+            }
+            if (prev !== undefined
+                && prev.error === ''
+                && JSON.stringify(prev.workspaces) === JSON.stringify(item.workspaces)
+                && JSON.stringify(prev.loose) === JSON.stringify(item.loose)) {
+              // Identical data — reuse exact previous group object so React skips subtree reconciliation.
+              next.push(prev)
+            } else {
+              next.push(item)
+            }
           }
-          try {
-            const remote = await api(`workspaces?peer=${encodeURIComponent(peer.id)}`)
-            next.push({ peer: peer.id, device: peer, workspaces: remote.workspaces ?? [], loose: remote.loose ?? [], error: '' })
-          } catch (failure) {
-            next.push({ peer: peer.id, device: peer, workspaces: [], loose: [], error: String(failure?.message ?? failure) })
-          }
-          setGroups([...next])
-        }
+          if (next.length === current.length && next.every((g, i) => g === current[i])) return current
+          return next
+        })
       }, [t])
 
       const refreshAll = useCallback(async () => {
@@ -1536,9 +1558,15 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer)
       }, [refreshAll])
 
+      // When a NEW device appears in paired list, load groups immediately via the locked refreshAll.
+      const prevPeerCountRef = useRef(null)
       useEffect(() => {
-        if (status?.peers?.length > 0) void refreshGroups(status)
-      }, [status?.peers?.length, refreshGroups])
+        const count = status?.peers?.length ?? 0
+        if (prevPeerCountRef.current !== null && count !== prevPeerCountRef.current) {
+          void refreshAll()
+        }
+        prevPeerCountRef.current = count
+      }, [status?.peers?.length, refreshAll])
 
       const workspaceKeyOfSession = (sessionId) => {
         for (const group of groups) {
@@ -2404,7 +2432,8 @@ window.__ModuleLoader__.load({
                     const deviceKey = group.peer
                     const collapsed = collapsedDevices[deviceKey] === true
                     const peerInfo = status?.peers?.find((peer) => peer.id === group.peer)
-                    const latency = group.peer === 'local' ? t('local') : peerInfo?.online ? `${peerInfo.latencyMs ?? '—'} ms` : t('offline')
+                    const isPeerOnline = peerInfo ? peerInfo.online === true : group.device?.online !== false
+                    const latency = group.peer === 'local' ? t('local') : isPeerOnline ? `${peerInfo?.latencyMs ?? group.device?.latencyMs ?? '—'} ms` : t('offline')
                     const searching = normalizedQuery !== ''
                     const rows = []
                     for (const workspace of group.workspaces) {
