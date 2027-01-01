@@ -2836,14 +2836,24 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Locate the content rectangle BELOW the native conversation tab bar (对话 / 参谋长 / 轨迹 / 数据库)
-     * and to the right of the sidebar. This leaves:
-     *   - the left sidebar menu completely intact and clickable,
-     *   - the native top title bar & window controls intact,
-     *   - the native conversation tabs row intact (clicking another tab closes this view).
+     * Locate the main content panel (the whole column right of the sidebar).
+     * The remote view paints its own native-looking session header (title row +
+     * 「对话」 tab) for the remote session, so it covers that panel completely —
+     * the native header otherwise shows the still-selected LOCAL session.
+     * The sidebar stays untouched and clickable.
      */
     function computeContentRegion() {
       if (typeof document === 'undefined' || typeof window === 'undefined') return null
+      const mainPanelEl = document.querySelector('div[class*="_mainPanel"]')
+      if (mainPanelEl !== null) {
+        const mr = mainPanelEl.getBoundingClientRect()
+        if (mr.width > 300 && mr.height > 300) {
+          return {
+            left: Math.round(mr.left), top: Math.round(mr.top),
+            width: Math.round(mr.width), height: Math.round(mr.height),
+          }
+        }
+      }
       // Prefer an existing conversation view tablist's bottom edge.
       const tabLists = [...document.querySelectorAll('[role="tablist"]')].filter((el) => {
         const r = el.getBoundingClientRect()
@@ -2896,6 +2906,24 @@ window.__ModuleLoader__.load({
         return () => { clearInterval(timer); window.removeEventListener('resize', update) }
       }, [])
 
+      // TEMP dev preview: #dsb-preview-remote renders the remote view against a local session.
+      useEffect(() => {
+        if (typeof location === 'undefined' || location.hash !== '#dsb-preview-remote') return
+        if (bridgeUi.activeRemoteSession !== null) return
+        void (async () => {
+          try {
+            const data = await api('workspaces?peer=local')
+            const ws = (data.workspaces ?? []).find((w) => (w.sessions ?? []).length > 0)
+            const s = ws?.sessions?.[0]
+            if (ws === undefined || s === undefined) return
+            bridgeUi.openRemoteSession({
+              peer: 'local', peerName: '本机预览', workspaceId: ws.id, workspaceTitle: ws.title,
+              id: s.id, title: s.title || '预览会话',
+            })
+          } catch { /* preview only */ }
+        })()
+      }, [])
+
       // Close overlay if user clicks outside our remote content region on interactive controls:
       // - native top tabs other than "对话" (参谋长 / 轨迹 / 数据库)
       // - left sidebar "新会话" / "插件" / other global nav or ANY local session row
@@ -2925,50 +2953,174 @@ window.__ModuleLoader__.load({
       }, [active])
 
       if (active === null || rect === null || ReactDOM === null) return null
-      return ReactDOM.createPortal(h(RemoteNativeSessionView, { target: active, rect, t }), document.body)
+      return ReactDOM.createPortal(
+        h(RemoteViewBoundary, { onClose: () => bridgeUi.closeRemoteSession() },
+          h(RemoteNativeSessionView, { target: active, rect, t })),
+        document.body)
     }
 
-    /** Compact collapsible row matching native "思考" / "运行命令" step rows. */
-    function StepCollapseRow({ kind, text, detail, time }) {
-      const [open, setOpen] = useState(false)
-      const isThink = kind === 'thinking'
-      const icon = isThink ? '⊘' : (kind === 'tool' ? '›_' : '•')
-      const label = isThink
-        ? `思考 · ${String(text).replace(/\s+/g, ' ').slice(0, 76)}${text.length > 76 ? '…' : ''}`
-        : text
-      return h('div', { style: { margin: '2px 0' } },
-        h('button', {
-          type: 'button',
-          onClick: () => setOpen((v) => !v),
+    /**
+     * Contains a rendering failure inside the remote session view so it can
+     * never bubble up to the sidebar's slot-error boundary and take the sidebar
+     * down with it.
+     */
+    class RemoteViewBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { error: null }
+      }
+      static getDerivedStateFromError(error) { return { error } }
+      componentDidCatch(error, info) {
+        console.error('[dsh-device-bridge] remote session view crashed:', error?.stack ?? error, info?.componentStack ?? '')
+      }
+      render() {
+        if (this.state.error === null) return this.props.children
+        return h('div', {
+          'data-dsb-remote-overlay': 'true',
           style: {
-            appearance: 'none', border: 'none', background: 'transparent', padding: '3px 0',
-            display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', maxWidth: '100%',
-            color: 'var(--dsw-alias-label-secondary,#7d8590)', fontSize: 13, textAlign: 'left',
+            position: 'fixed', inset: 0, zIndex: 61, background: 'var(--dsw-alias-bg-base, #fff)',
+            color: 'var(--dsw-alias-label-primary)', padding: 24, fontSize: 13, overflow: 'auto',
           },
         },
-          h('span', { style: { color: 'var(--dsw-alias-label-tertiary,#8b949e)', fontSize: 12, flex: '0 0 auto', fontFamily: 'monospace' } }, icon),
-          h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label),
-          h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary,#8b949e)', marginLeft: 4 } }, open ? '收起' : ''),
-        ),
-        open && detail !== undefined && detail !== null && String(detail) !== '' ? h('pre', {
+          h('div', { style: { fontWeight: 600, marginBottom: 8 } }, '远端会话视图渲染出错'),
+          h('pre', { style: { whiteSpace: 'pre-wrap', fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+            String(this.state.error?.message ?? this.state.error)),
+          h('button', {
+            type: 'button', onClick: () => this.props.onClose?.(),
+            style: {
+              marginTop: 12, padding: '4px 10px', borderRadius: 6,
+              border: '1px solid var(--dsw-alias-border-l3)', background: 'transparent',
+              color: 'inherit', cursor: 'pointer', fontSize: 12,
+            },
+          }, '返回本机会话'))
+      }
+    }
+
+    /** Native-looking reasoning row (same DisclosureRow primitive the real chat uses). */
+    function RemoteThinkingRow({ text, running }) {
+      const [open, setOpen] = useState(false)
+      const oneLine = String(text ?? '').replace(/\s+/g, ' ').trim()
+      const summary = oneLine.length > 96 ? `${oneLine.slice(0, 96)}…` : oneLine
+      const Disclosure = uiPrimitives?.DisclosureRow
+      if (Disclosure === undefined) {
+        return h('div', { style: { fontSize: 13, color: 'var(--dsw-alias-label-tertiary)', padding: '2px 0' } }, `思考 · ${summary}`)
+      }
+      return h(Disclosure, {
+        icon: uiPrimitives.IconThinkOutlineRegular === undefined ? null : h(uiPrimitives.IconThinkOutlineRegular, { size: 14 }),
+        title: '思考',
+        running: running === true,
+        open,
+        expandable: true,
+        expandOnRowClick: true,
+        onToggle: () => setOpen((v) => !v),
+        collapsedContent: h('span', {
           style: {
-            margin: '4px 0 8px 22px', padding: '8px 12px', borderRadius: 8, fontSize: 12, lineHeight: 1.55,
-            background: 'var(--dsw-alias-bg-layer-1,rgba(128,128,128,.08))', color: 'var(--dsw-alias-label-secondary,#9aa4b2)',
-            whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 300, overflowY: 'auto',
+            marginLeft: 8, fontSize: 13, color: 'var(--dsw-alias-label-tertiary)',
+            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
           },
-        }, String(detail).slice(0, 2500)) : (open && isThink ? h('div', {
-          style: { margin: '4px 0 8px 22px', fontSize: 12.5, lineHeight: 1.65, color: 'var(--dsw-alias-label-secondary,#9aa4b2)', whiteSpace: 'pre-wrap' },
-        }, text) : null),
+        }, summary),
+      }, open ? h('div', {
+        style: {
+          margin: '2px 0 8px 24px', fontSize: 12.5, lineHeight: 1.7,
+          whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: 'var(--dsw-alias-label-secondary)',
+        },
+      }, text) : null)
+    }
+
+    /** Native-looking tool row (title + expandable input/output). */
+    function RemoteToolRow({ text, detail, running }) {
+      const [open, setOpen] = useState(false)
+      const Disclosure = uiPrimitives?.DisclosureRow
+      if (Disclosure === undefined) {
+        return h('div', { style: { fontSize: 13, color: 'var(--dsw-alias-label-tertiary)', padding: '2px 0' } }, text)
+      }
+      return h(Disclosure, {
+        icon: uiPrimitives.IconTerminalOutlineRegular === undefined ? null : h(uiPrimitives.IconTerminalOutlineRegular, { size: 14 }),
+        title: text,
+        running: running === true,
+        open,
+        expandable: true,
+        expandOnRowClick: true,
+        onToggle: () => setOpen((v) => !v),
+      }, open ? h('pre', {
+        style: {
+          margin: '4px 0 8px 24px', padding: '8px 12px', borderRadius: 8, fontSize: 12, lineHeight: 1.55,
+          background: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,.08))',
+          color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+          maxHeight: 320, overflowY: 'auto', fontFamily: 'var(--dsw-font-mono, ui-monospace, monospace)',
+        },
+      }, String(detail ?? '').slice(0, 4000)) : null)
+    }
+
+    /** Right-hand panel for the remote session, mirroring the native session panel sections. */
+    function RemoteSessionPanel({ session, target, running }) {
+      const cwd = String(session?.cwd ?? '')
+      const queue = Array.isArray(session?.state?.queue) ? session.state.queue : []
+      const copyCwd = () => {
+        try { void navigator.clipboard?.writeText(cwd) } catch { /* clipboard unavailable */ }
+      }
+      const heading = (label) => h('div', {
+        style: {
+          fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)',
+          margin: '16px 0 6px', letterSpacing: 0.2,
+        },
+      }, label)
+      const row = (key, lead, content, trailing) => h('div', {
+        key,
+        'data-session-panel-row': '',
+        style: { display: 'flex', alignItems: 'center', gap: 8, minHeight: 28, fontSize: 13, color: 'var(--dsw-alias-label-primary)' },
+      },
+        lead === null || lead === undefined ? null : h('span', { style: { flex: '0 0 auto', display: 'inline-flex', alignItems: 'center' } }, lead),
+        h('div', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, content),
+        trailing === undefined ? null : trailing)
+      return h('aside', {
+        'data-dsb-remote-panel': 'true',
+        style: {
+          flex: '0 0 auto', width: 300, boxSizing: 'border-box', overflowY: 'auto', overflowX: 'hidden',
+          padding: '0 14px 16px 18px',
+        },
+      },
+        heading('环境'),
+        h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 13 } },
+          h('span', { style: { color: 'var(--dsw-alias-label-tertiary)', lineHeight: '20px', flex: '0 0 auto' } }, '•'),
+          h('div', { style: { flex: 1, minWidth: 0 } },
+            h('div', { title: cwd, style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', lineHeight: '20px' } }, cwd || '—'),
+            h('div', { style: { fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', marginTop: 2 } }, `远端目录 · ${target.peerName}`),
+          ),
+          h('button', {
+            type: 'button', onClick: copyCwd,
+            style: {
+              appearance: 'none', border: '0.5px solid var(--dsw-alias-border-l3)', background: 'transparent',
+              color: 'var(--dsw-alias-label-secondary)', fontSize: 11.5, borderRadius: 6,
+              padding: '1px 8px', cursor: 'pointer', flex: '0 0 auto',
+            },
+          }, '复制'),
+        ),
+        heading('会话状态'),
+        row('running',
+          h('span', {
+            style: {
+              width: 8, height: 8, borderRadius: 999,
+              background: running ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)',
+            },
+          }), running ? '运行中' : '空闲'),
+        queue.length > 0
+          ? row('queue', h('span', { style: { width: 8, height: 8 } }), `${queue.length} 条排队消息`)
+          : null,
+        heading('远端电脑'),
+        row('peer', null, target.peerName,
+          h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', flex: '0 0 auto' } }, '对端')),
       )
     }
 
-    /** Native-looking conversation view rendered ONLY inside the conversation body area (sidebar & top chrome untouched). */
+    /** Native-looking conversation view rendered inside the main panel area (sidebar & top chrome untouched). */
     function RemoteNativeSessionView({ target, rect, t }) {
       const [session, setSession] = useState(null)
       const [loading, setLoading] = useState(true)
       const [error, setError] = useState('')
       const [draft, setDraft] = useState('')
       const [sending, setSending] = useState(false)
+      const [showPanel, setShowPanel] = useState(true)
       const scrollRef = useRef(null)
       const stickBottomRef = useRef(true)
       const key = `${target.peer}:${target.id}`
@@ -3029,6 +3181,17 @@ window.__ModuleLoader__.load({
         .map((item) => ({ ...item, text: stripTagsClient(item.text) }))
         .filter((item) => item.kind !== 'user' || item.text !== '')
       const running = session?.state?.running === true
+      const queue = Array.isArray(session?.state?.queue) ? session.state.queue : []
+      const title = String(session?.title ?? target.title ?? '远端会话')
+      const lastItem = rawItems.length > 0 ? rawItems[rawItems.length - 1] : null
+
+      const headerAction = (label, onClick) => h('button', {
+        type: 'button', onClick,
+        style: {
+          appearance: 'none', border: 'none', background: 'transparent', cursor: 'pointer',
+          fontSize: 12, color: 'var(--dsw-alias-label-secondary)', padding: '2px 6px', borderRadius: 6,
+        },
+      }, label)
 
       return h('div', {
         'data-dsb-remote-overlay': 'true',
@@ -3044,80 +3207,159 @@ window.__ModuleLoader__.load({
           color: 'var(--dsw-alias-label-primary,#1f2328)',
           fontFamily: 'inherit',
           boxSizing: 'border-box',
+          overflow: 'hidden',
         },
         onClick: (e) => e.stopPropagation(),
       },
-        // Thin context strip at the very top of the content region indicating this is a remote session on peerName.
-        h('div', {
+        // Native-looking session header: title row + single 「对话」 tab, drawn for the remote session.
+        h('header', {
           style: {
-            flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: 8, padding: '5px 18px', fontSize: 11.5,
-            borderBottom: '1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.1))',
-            color: 'var(--dsw-alias-label-secondary,#8b949e)', background: 'var(--dsw-alias-bg-layer-1,rgba(128,128,128,.03))',
+            flex: 'none', display: 'flex', flexDirection: 'column', boxSizing: 'border-box',
+            padding: '10px 28px 0 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
+            minHeight: 76,
           },
         },
-          h('span', null, '正在查看远端电脑上的会话：'),
-          h('strong', { style: { color: 'var(--dsw-alias-label-primary,#1f2328)', fontWeight: 600 } }, target.peerName),
-          session?.cwd ? h('span', { style: { opacity: 0.75, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 360 } }, `· ${session.cwd}`) : null,
-          running ? h('span', { style: { color: 'var(--dsw-alias-state-business-primary,#2f6fed)' } }, '· 运行中') : null,
-          h('span', { style: { flex: 1 } }),
-          h('button', {
-            type: 'button', onClick: () => void load(true),
-            style: { appearance: 'none', border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 11.5 },
-          }, t('refresh')),
-          h('button', {
-            type: 'button', onClick: () => bridgeUi.closeRemoteSession(),
-            style: { appearance: 'none', border: '1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25))', background: 'transparent', color: 'var(--dsw-alias-label-primary,#1f2328)', cursor: 'pointer', fontSize: 11.5, borderRadius: 5, padding: '1px 8px', marginLeft: 4 },
-          }, '返回本机会话'),
-        ),
-
-        // Conversation scroll area
-        h('div', {
-          ref: scrollRef,
-          onScroll: (e) => {
-            const el = e.currentTarget
-            stickBottomRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 140
-          },
-          style: { flex: '1 1 auto', overflowY: 'auto', padding: '20px 28px 24px' },
-        },
-          h('div', { style: { maxWidth: 860, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 6 } },
-            loading && rawItems.length === 0
-              ? h('div', { style: { textAlign: 'center', padding: '60px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } }, '正在连接远端会话…')
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, minHeight: 30, minWidth: 0 } },
+            h('div', {
+              title,
+              style: {
+                fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap', minWidth: 0,
+              },
+            }, title),
+            h('span', {
+              style: {
+                flex: '0 0 auto', fontSize: 11, lineHeight: '16px', padding: '1px 7px', borderRadius: 999,
+                border: '0.5px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-secondary)',
+                whiteSpace: 'nowrap',
+              },
+            }, `远端 · ${target.peerName}`),
+            running
+              ? h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-state-business-primary)', flex: '0 0 auto' } }, '运行中')
               : null,
-            !loading && rawItems.length === 0 && error === ''
-              ? h('div', { style: { textAlign: 'center', padding: '60px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } }, t('sessionEmpty'))
-              : null,
-            rawItems.map((m, idx) => {
-              const k = String(m.id ?? idx)
-              if (m.kind === 'thinking') return h(StepCollapseRow, { key: k, kind: 'thinking', text: m.text })
-              if (m.kind === 'tool') return h(StepCollapseRow, { key: k, kind: 'tool', text: m.text, detail: `${m.args ?? ''}\n${m.result ?? ''}` })
-              if (m.kind === 'user') {
-                return h('div', { key: k, style: { display: 'flex', justifyContent: 'flex-end', margin: '14px 0 8px' } },
-                  h('div', {
-                    style: {
-                      maxWidth: '80%', padding: '10px 14px', borderRadius: '14px 14px 4px 14px',
-                      background: 'var(--dsw-alias-bg-layer-2,var(--dsw-alias-interactive-bg-hover,#f0f2f5))',
-                      fontSize: 14, lineHeight: 1.65, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-                    },
-                  }, m.images > 0 ? `[${m.images} 张图片]\n` : '', m.text),
-                )
-              }
-              return h('div', { key: k, style: { margin: '4px 0 12px', fontSize: 14, lineHeight: 1.75, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, m.text)
-            }),
-            running ? h('div', { style: { fontSize: 12.5, color: 'var(--dsw-alias-label-secondary,#2f6fed)', marginTop: 6 } }, '深度求索中…') : null,
-            error !== '' ? h('div', { style: { fontSize: 12, color: T.err, marginTop: 8 } }, `连接远端会话失败：${error}`) : null,
+            h('span', { style: { flex: 1, minWidth: 8 } }),
+            headerAction(t('refresh'), () => void load(true)),
+            headerAction(showPanel ? '隐藏状态' : '显示状态', () => setShowPanel((v) => !v)),
+            h('button', {
+              type: 'button', onClick: () => bridgeUi.closeRemoteSession(),
+              style: {
+                appearance: 'none', border: '0.5px solid var(--dsw-alias-border-l3)', background: 'transparent',
+                color: 'var(--dsw-alias-label-primary)', cursor: 'pointer', fontSize: 12,
+                borderRadius: 6, padding: '1px 9px', flex: '0 0 auto',
+              },
+            }, '返回本机会话'),
+          ),
+          h('div', { style: { display: 'flex', gap: 32, marginTop: 10, paddingLeft: 8 } },
+            h('span', {
+              style: {
+                position: 'relative', fontSize: 13, lineHeight: '16px', fontWeight: 500,
+                padding: '10px 10px 9px', margin: '-10px -10px 0',
+                color: 'var(--dsw-alias-state-business-primary)',
+              },
+            }, '对话',
+            h('span', {
+              style: {
+                position: 'absolute', left: 10, right: 10, bottom: -1, height: 2, borderRadius: 2,
+                background: 'var(--dsw-alias-state-business-primary)',
+              },
+            })),
           ),
         ),
 
-        // Native-looking composer
-        h('div', { style: { flex: '0 0 auto', padding: '0 28px 16px' } },
-          h('div', { style: { maxWidth: 860, margin: '0 auto' } },
+        // Conversation + right-hand session panel.
+        h('div', { style: { flex: '1 1 auto', minHeight: 0, display: 'flex', overflow: 'hidden' } },
+          h('div', {
+            ref: scrollRef,
+            onScroll: (e) => {
+              const el = e.currentTarget
+              stickBottomRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 140
+            },
+            style: { flex: '1 1 auto', minWidth: 0, overflowY: 'auto', padding: '12px 24px 24px' },
+          },
             h('div', {
               style: {
-                border: '1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,#d8dee6))',
-                borderRadius: 18,
-                background: 'var(--dsw-alias-bg-layer-1,#fff)',
-                padding: '10px 12px 8px 16px',
-                boxShadow: '0 2px 12px rgba(0,0,0,.04)',
+                maxWidth: 'var(--dsh-chat-content-width, 760px)', margin: '0 auto',
+                display: 'flex', flexDirection: 'column', gap: 6,
+              },
+            },
+              loading && rawItems.length === 0
+                ? h('div', { style: { textAlign: 'center', padding: '60px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } }, '正在连接远端会话…')
+                : null,
+              !loading && rawItems.length === 0 && error === ''
+                ? h('div', { style: { textAlign: 'center', padding: '60px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } }, t('sessionEmpty'))
+                : null,
+              rawItems.map((m, idx) => {
+                const k = String(m.id ?? idx)
+                if (m.kind === 'thinking') {
+                  return h(RemoteThinkingRow, {
+                    key: k, text: m.text, running: running && lastItem === m,
+                  })
+                }
+                if (m.kind === 'tool') {
+                  return h(RemoteToolRow, {
+                    key: k, text: m.text, detail: `${m.args ?? ''}\n${m.result ?? ''}`, running: false,
+                  })
+                }
+                if (m.kind === 'user') {
+                  return h('div', { key: k, style: { display: 'flex', justifyContent: 'flex-end', margin: '14px 0 8px' } },
+                    h('div', {
+                      style: {
+                        maxWidth: 'min(calc(var(--dsh-chat-content-width, 760px) * 0.702), 82%)',
+                        padding: '10px 14px', borderRadius: 14,
+                        background: 'var(--dsw-alias-bg-layer-2, var(--dsw-alias-interactive-bg-hover, #f0f2f5))',
+                        fontSize: 'var(--dsh-content-font-size, 14px)', lineHeight: 1.65,
+                        whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+                      },
+                    }, m.images > 0 ? `[${m.images} 张图片]\n` : '', m.text),
+                  )
+                }
+                return h('div', {
+                  key: k,
+                  style: {
+                    margin: '4px 0 12px', fontSize: 'var(--dsh-content-font-size, 14px)', lineHeight: 1.75,
+                    whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+                  },
+                }, m.text)
+              }),
+              running
+                ? h('div', {
+                  style: {
+                    fontSize: 12.5, color: 'var(--dsw-alias-label-secondary)', marginTop: 6,
+                    display: 'inline-flex', alignItems: 'center', gap: 6,
+                  },
+                  'data-shimmer-decoration': true,
+                }, '深度求索中…')
+                : null,
+              error !== ''
+                ? h('div', { style: { fontSize: 12, color: T.err, marginTop: 8 } }, `连接远端会话失败：${error}`)
+                : null,
+            ),
+          ),
+          showPanel
+            ? h(RemoteSessionPanel, { session, target, running })
+            : null,
+        ),
+
+        // Native-looking composer.
+        h('div', { style: { flex: '0 0 auto', padding: '0 24px 8px' } },
+          h('div', { style: { maxWidth: 'calc(var(--dsh-chat-content-width, 760px) + 32px)', margin: '0 auto' } },
+            queue.length > 0
+              ? h('div', {
+                style: {
+                  display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, padding: '4px 10px',
+                  borderRadius: 10, background: 'var(--dsw-alias-interactive-bg-hover)',
+                  fontSize: 12, color: 'var(--dsw-alias-label-secondary)',
+                },
+              }, `${queue.length} 条排队消息`)
+              : null,
+            h('div', {
+              style: {
+                display: 'flex', flexDirection: 'column', gap: 12, boxSizing: 'border-box',
+                padding: '8px 12px 8px 16px',
+                borderRadius: 'var(--dsw-radius-panel, 16px)',
+                background: 'var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-1, #fff))',
+                boxShadow: 'var(--dsw-elevation-soft, 0 2px 12px rgba(0,0,0,.05))',
+                fontSize: 'var(--dsh-content-font-size, 14px)', lineHeight: '24px',
               },
             },
               h('textarea', {
@@ -3129,25 +3371,30 @@ window.__ModuleLoader__.load({
                     void send()
                   }
                 },
-                placeholder: `发消息给「${target.peerName}」上的这个会话…`,
-                rows: 2,
+                placeholder: `给 ${target.peerName} 上的这个会话发消息…`,
+                rows: 1,
                 style: {
                   width: '100%', border: 'none', outline: 'none', resize: 'none', background: 'transparent',
-                  color: 'inherit', font: 'inherit', fontSize: 13.5, lineHeight: 1.6, minHeight: 44, boxSizing: 'border-box',
+                  color: 'inherit', font: 'inherit', lineHeight: '24px', minHeight: 24,
+                  padding: '6px 0 0', boxSizing: 'border-box',
                 },
               }),
-              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 } },
-                h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary,#999)' } }, `${target.peerName} · Enter 发送`),
+              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
+                h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary, #999)' } }, `${target.peerName} · Enter 发送`),
                 h('button', {
                   type: 'button',
                   disabled: sending || draft.trim() === '',
                   onClick: () => void send(),
+                  'aria-label': '发送',
                   style: {
                     appearance: 'none', border: 'none', borderRadius: 999, width: 30, height: 30,
                     display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-                    background: (sending || draft.trim() === '') ? 'var(--dsw-alias-bg-layer-3,#e5e9f0)' : 'var(--dsw-alias-state-business-primary,#2f6fed)',
-                    color: (sending || draft.trim() === '') ? 'var(--dsw-alias-label-tertiary,#999)' : '#fff',
-                    cursor: (sending || draft.trim() === '') ? 'default' : 'pointer', fontSize: 15, fontWeight: 700,
+                    background: (sending || draft.trim() === '')
+                      ? 'var(--dsw-alias-bg-layer-3, #e5e9f0)'
+                      : 'var(--dsw-alias-state-business-primary, #2f6fed)',
+                    color: (sending || draft.trim() === '') ? 'var(--dsw-alias-label-tertiary, #999)' : '#fff',
+                    cursor: (sending || draft.trim() === '') ? 'default' : 'pointer',
+                    fontSize: 15, fontWeight: 700,
                   },
                 }, '↑'),
               ),
