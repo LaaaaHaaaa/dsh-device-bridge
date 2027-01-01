@@ -4,6 +4,8 @@
  * without a human clicking through the panel.
  */
 
+import { runWithToolSession } from './bridge.js'
+
 const outputSchema = (properties, required = []) => ({
   type: 'object',
   additionalProperties: true,
@@ -38,8 +40,13 @@ export function registerTools(ctx, bridge, logger = console) {
         schema: outputSchema({ result: { type: 'object' } }, ['result']),
         render: (_args, value) => renderJson(value),
       },
-      async execute(args) {
-        return { result: await execute(args ?? {}) }
+      async execute(args, exec) {
+        const run = () => execute(args ?? {}, exec)
+        const sessionId = exec?.agent?.id
+        const result = typeof sessionId === 'string' && sessionId !== ''
+          ? await runWithToolSession(sessionId, run)
+          : await run()
+        return { result }
       },
     })
     // remove the helper key before the schema is sent

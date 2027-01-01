@@ -273,6 +273,25 @@ window.__ModuleLoader__.load({
       remoteComposerPlaceholder: 'Send a message to this remote session…',
       remoteSentTo: 'Runs on',
       queryDone: 'Collected materials from "{name}"',
+      callsSection: 'Calls to other computers',
+      callMethodWorkspaceQuery: 'Workspace query',
+      callMethodWorkspacesList: 'Workspace list',
+      callMethodWorkspacesRename: 'Rename workspace',
+      callMethodSessionsEvents: 'Read conversation',
+      callMethodSessionsPrompt: 'Send message',
+      callMethodSessionsCreate: 'New session',
+      callMethodSessionsState: 'Session state',
+      callMethodSessionsRename: 'Rename session',
+      callMethodSessionsArchive: 'Archive session',
+      callMethodSessionsUnarchive: 'Unarchive session',
+      callMethodSessionsPin: 'Pin session',
+      callMethodSessionsFork: 'Fork session',
+      callMethodSessionsRead: 'Mark read',
+      callMethodFilesList: 'List files',
+      callMethodFilesRead: 'Read file',
+      callMethodMemorySync: 'Sync memory',
+      callMethodPing: 'Ping',
+      callMethodDeviceInfo: 'Device info',
       providerCardTitle: 'Service provider & transport',
       provTabAuto: 'Auto',
       provTabAutoSub: 'P2P-first auto',
@@ -599,6 +618,25 @@ window.__ModuleLoader__.load({
       remoteComposerPlaceholder: '发送消息到这个远端会话…',
       remoteSentTo: '运行于',
       queryDone: '已从「{name}」收集到资料',
+      callsSection: '调用对方',
+      callMethodWorkspaceQuery: '工作区查询',
+      callMethodWorkspacesList: '工作区列表',
+      callMethodWorkspacesRename: '重命名工作区',
+      callMethodSessionsEvents: '读取对话',
+      callMethodSessionsPrompt: '发送消息',
+      callMethodSessionsCreate: '新建会话',
+      callMethodSessionsState: '会话状态',
+      callMethodSessionsRename: '重命名会话',
+      callMethodSessionsArchive: '归档会话',
+      callMethodSessionsUnarchive: '取消归档',
+      callMethodSessionsPin: '置顶会话',
+      callMethodSessionsFork: '分叉会话',
+      callMethodSessionsRead: '标为已读',
+      callMethodFilesList: '文件列表',
+      callMethodFilesRead: '读取文件',
+      callMethodMemorySync: '同步记忆',
+      callMethodPing: 'Ping',
+      callMethodDeviceInfo: '设备信息',
       providerCardTitle: '服务商与传输',
       provTabAuto: '自动',
       provTabAutoSub: 'P2P 优先 · 自动兜底',
@@ -948,6 +986,118 @@ window.__ModuleLoader__.load({
         throw failure
       }
       return data
+    }
+
+    // ---------------------------------------------------------------------
+    // Session panel 「调用对方」 activity
+    //
+    // While this session's agent calls another paired computer (workspace_query,
+    // device_* tools …) the host records the call in `bridge.callLog` and the page
+    // polls `GET calls`; we surface those records as a Session panel section on
+    // the right, so the reader can see at a glance that another computer was
+    // asked something (and whether it is still working).
+    // ---------------------------------------------------------------------
+    const CALL_ACTIVITY_ID = 'device-bridge-calls'
+    const callActivityStore = {
+      records: [],
+      version: 0,
+      listeners: new Set(),
+      timer: null,
+      loading: false,
+      lastJson: '',
+      async refresh() {
+        if (this.loading) return
+        this.loading = true
+        try {
+          const data = await api('calls', undefined, 8000)
+          const records = Array.isArray(data?.calls) ? data.calls : []
+          const json = JSON.stringify(records)
+          if (json === this.lastJson) return
+          this.lastJson = json
+          this.records = records
+          this.version += 1
+          for (const listener of [...this.listeners]) {
+            try { listener() } catch { /* a stale subscriber must not break the poll */ }
+          }
+        } catch {
+          /* keep the last known list; the host may be mid-reload */
+        } finally {
+          this.loading = false
+        }
+      },
+      subscribe(listener) {
+        this.listeners.add(listener)
+        if (this.timer === null) {
+          void this.refresh()
+          this.timer = setInterval(() => void this.refresh(), 1200)
+        }
+        return () => {
+          this.listeners.delete(listener)
+          if (this.listeners.size === 0 && this.timer !== null) {
+            clearInterval(this.timer)
+            this.timer = null
+          }
+        }
+      },
+    }
+
+    const CALL_METHOD_KEYS = {
+      'workspace.query': 'callMethodWorkspaceQuery',
+      'workspaces.list': 'callMethodWorkspacesList',
+      'workspaces.rename': 'callMethodWorkspacesRename',
+      'sessions.events': 'callMethodSessionsEvents',
+      'sessions.prompt': 'callMethodSessionsPrompt',
+      'sessions.create': 'callMethodSessionsCreate',
+      'sessions.state': 'callMethodSessionsState',
+      'sessions.rename': 'callMethodSessionsRename',
+      'sessions.archive': 'callMethodSessionsArchive',
+      'sessions.unarchive': 'callMethodSessionsUnarchive',
+      'sessions.pin': 'callMethodSessionsPin',
+      'sessions.fork': 'callMethodSessionsFork',
+      'sessions.read': 'callMethodSessionsRead',
+      'files.list': 'callMethodFilesList',
+      'files.read': 'callMethodFilesRead',
+      'files.chunk': 'callMethodFilesRead',
+      'memory.pull': 'callMethodMemorySync',
+      'memory.push': 'callMethodMemorySync',
+      'ping': 'callMethodPing',
+      'device.info': 'callMethodDeviceInfo',
+    }
+
+    const callActivitySnapshots = new Map() // sessionId -> { version, localeRevision, items }
+
+    /** Build the stable activity-item snapshot for one Session (identity-stable until inputs change). */
+    function callActivityItems(sessionId, t) {
+      const localeRevision = pluginCtx?.locale?.getSnapshot?.()?.revision ?? 0
+      const cached = callActivitySnapshots.get(sessionId)
+      if (cached !== undefined && cached.version === callActivityStore.version && cached.localeRevision === localeRevision) {
+        return cached.items
+      }
+      const items = callActivityStore.records
+        .filter((record) => record.sessionId === sessionId)
+        .slice(0, 8)
+        .map((record) => {
+          const key = CALL_METHOD_KEYS[record.method]
+          const label = key === undefined ? String(record.method ?? '') : t(key)
+          const text = record.peerName ? `${record.peerName} · ${label}` : label
+          const running = record.status === 'running'
+          const description = []
+          if (record.method !== label) description.push(record.method)
+          if (record.transport) description.push(record.transport)
+          if (record.error) description.push(record.error)
+          return {
+            id: record.id,
+            status: running ? 'running' : (record.status === 'failed' ? 'failed' : 'done'),
+            text,
+            time: running ? record.startedAt : (record.endedAt ?? record.startedAt),
+            details: {
+              title: text,
+              ...(description.length > 0 ? { description } : {}),
+            },
+          }
+        })
+      callActivitySnapshots.set(sessionId, { version: callActivityStore.version, localeRevision, items })
+      return items
     }
 
     function fmtBytes(value) {
@@ -4516,6 +4666,27 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** 16px glyph for the Session island: two computers exchanging a call. */
+    function CallActivityIcon() {
+      return h('svg', {
+        width: 16,
+        height: 16,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        'aria-hidden': 'true',
+        style: { display: 'block' },
+      },
+      h('rect', { x: 1.6, y: 2.4, width: 6, height: 4.2, rx: 1, stroke: 'currentColor', strokeWidth: 1.2 }),
+      h('rect', { x: 8.4, y: 9.4, width: 6, height: 4.2, rx: 1, stroke: 'currentColor', strokeWidth: 1.2 }),
+      h('path', {
+        d: 'M6.4 6.5 L10.1 9.3 M10.1 9.3 L8.4 9.1 M10.1 9.3 L9.8 7.6',
+        stroke: 'currentColor',
+        strokeWidth: 1.2,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+      }))
+    }
+
     return {
       inject: ['slots', 'locale', 'layout', 'workspaces', 'uiWorkspace'],
       apply(ctx) {
@@ -4540,6 +4711,25 @@ window.__ModuleLoader__.load({
           label: () => t('nav'),
           locale: NS,
         }, Icon))
+        // 「调用对方」 in the Session panel on the right (dsh-client-ui-session-panel).
+        // Optional service: profiles without the panel simply skip this section.
+        ctx.inject(['sessionPanelActivities'], (scope) => {
+          ctx.slots.inject('conversation.session.panel.activity.icon', () => ctx.slots.register({
+            name: 'conversation.session.panel.activity.icon',
+            key: CALL_ACTIVITY_ID,
+          }, CallActivityIcon))
+          scope.effect(() => scope.sessionPanelActivities.register({
+            id: CALL_ACTIVITY_ID,
+            // After 「环境」(0), before 「子智能体」(200): when the agent reaches another
+            // computer for this session, that is the first thing to show.
+            order: 150,
+            title: () => t('callsSection'),
+            observe: (sessionId) => ({
+              getSnapshot: () => callActivityItems(sessionId, t),
+              subscribe: (listener) => callActivityStore.subscribe(listener),
+            }),
+          }), 'device-bridge: calls session-panel activity')
+        })
       },
     }
   },

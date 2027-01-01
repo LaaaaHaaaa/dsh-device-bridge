@@ -16,6 +16,7 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import https from 'node:https'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 
 import {
@@ -38,6 +39,13 @@ const INVITE_TTL_MS = 10 * 60 * 1000
 const RPC_TIMEOUT_MS = 30_000
 const MAX_FILE_CHUNK = 512 * 1024
 const MAX_READ_BYTES = 2 * 1024 * 1024
+
+/** Carries the calling Session id from a tool body into the bridge calls it makes. */
+const toolSessionStore = new AsyncLocalStorage()
+
+export function runWithToolSession(sessionId, fn) {
+  return toolSessionStore.run(sessionId, fn)
+}
 
 /**
  * POST JSON and read JSON back, with a separate budget for TCP connect.
@@ -256,6 +264,8 @@ export class DeviceBridge {
     this.replyCache = new Map() // envelope.id -> { reply, at } — idempotent re-delivery
     this.inflightReplies = new Map() // envelope.id -> Promise<reply|undefined> (concurrent duplicates)
     this.listenerRetryTimer = null
+    this.callLog = [] // recent remote calls made on behalf of a Session (newest first)
+    this.callSeq = 0
     // Lightweight transport diagnostics surfaced in `status()` (no secrets) so a
     // stuck peer link can be told apart from a peer that simply never polls.
     this.diag = {
@@ -1207,6 +1217,56 @@ export class DeviceBridge {
    * as possible; the provider path then only carries signaling.
    */
   async call(peerId, method, params = {}, timeoutMs = RPC_TIMEOUT_MS) {
+    const peer = this.store.peer(peerId)
+    const record = peer === undefined ? null : this.#beginCallRecord(peer, method)
+    if (record === null) return this.#callInner(peerId, method, params, timeoutMs)
+    try {
+      const result = await this.#callInner(peerId, method, params, timeoutMs)
+      this.#endCallRecord(record, 'done')
+      return result
+    } catch (error) {
+      this.#endCallRecord(record, 'failed', error)
+      throw error
+    }
+  }
+
+  /** Start tracking a remote call for the Session panel's 「调用对方」 activity (tool-initiated only). */
+  #beginCallRecord(peer, method) {
+    const sessionId = toolSessionStore.getStore()
+    if (typeof sessionId !== 'string' || sessionId === '') return null
+    const record = {
+      id: `call-${Date.now().toString(36)}-${(this.callSeq += 1).toString(36)}`,
+      sessionId,
+      peerId: peer.id,
+      peerName: peer.name,
+      platform: peer.platform ?? '',
+      method,
+      startedAt: Date.now(),
+      endedAt: null,
+      status: 'running',
+      transport: '',
+      error: '',
+    }
+    this.callLog.unshift(record)
+    if (this.callLog.length > 80) this.callLog.length = 80
+    return record
+  }
+
+  #endCallRecord(record, status, error) {
+    record.status = status
+    record.endedAt = Date.now()
+    if (error !== undefined) record.error = String(error?.message ?? error).slice(0, 300)
+    record.transport = this.store.peer(record.peerId)?.transport ?? ''
+  }
+
+  /** Recent cross-device calls made by a Session's agent, newest first. */
+  recentCallActivity() {
+    const cutoff = Date.now() - 10 * 60_000
+    this.callLog = this.callLog.filter((item) => item.status === 'running' || (item.endedAt ?? item.startedAt) >= cutoff)
+    return this.callLog
+  }
+
+  async #callInner(peerId, method, params = {}, timeoutMs = RPC_TIMEOUT_MS) {
     const peer = this.store.peer(peerId)
     if (peer === undefined) throw new Error('设备未配对')
     const key = this.#keyOf(peer)

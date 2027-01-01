@@ -93,6 +93,10 @@ export function registerRoutes(ctx, bridge, logger = console) {
         return bridge.status()
       }
 
+      if (req.method === 'GET' && path === 'calls') {
+        return { calls: bridge.recentCallActivity() }
+      }
+
       if (req.method === 'POST' && path === 'settings') {
         const body = await readJson(req)
         const settings = bridge.store.updateSettings(body ?? {})
