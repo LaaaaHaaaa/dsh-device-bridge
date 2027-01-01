@@ -46,5 +46,23 @@
   },
   "dependencies": {
     "werift": "0.29.5"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LaaaaHaaaa/dsh-device-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/LaaaaHaaaa/dsh-device-bridge/issues"
+  },
+  "homepage": "https://github.com/LaaaaHaaaa/dsh-device-bridge#readme",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "p2p",
+    "webrtc",
+    "tailscale",
+    "zeronews",
+    "cross-device"
+  ]
 }
