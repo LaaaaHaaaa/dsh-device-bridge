@@ -3114,6 +3114,12 @@ window.__ModuleLoader__.load({
     }
 
     /** Native-looking conversation view rendered inside the main panel area (sidebar & top chrome untouched). */
+    // Last snapshot per remote session, kept for the lifetime of the page: switching
+    // back (or reopening) renders the cached conversation immediately, then refreshes
+    // in the background. Wiped on reload — the cache is memory only.
+    const remoteSessionCache = new Map()
+    const REMOTE_SESSION_CACHE_MAX = 12
+
     function RemoteNativeSessionView({ target, rect, t }) {
       const [session, setSession] = useState(null)
       const [loading, setLoading] = useState(true)
@@ -3124,28 +3130,49 @@ window.__ModuleLoader__.load({
       const scrollRef = useRef(null)
       const stickBottomRef = useRef(true)
       const key = `${target.peer}:${target.id}`
+      const keyRef = useRef(key)
+      keyRef.current = key
 
       const load = useCallback(async (initial = false) => {
         if (initial) setLoading(true)
         try {
           const data = await api(`session?peer=${encodeURIComponent(target.peer)}&id=${encodeURIComponent(target.id)}&max=100`, undefined, 35_000)
+          // The reader may have switched sessions while this request was in flight.
+          if (keyRef.current !== key) return
+          remoteSessionCache.set(key, data)
+          if (remoteSessionCache.size > REMOTE_SESSION_CACHE_MAX) {
+            remoteSessionCache.delete(remoteSessionCache.keys().next().value)
+          }
           setSession(data)
           setError('')
         } catch (failure) {
+          if (keyRef.current !== key) return
           setError(String(failure?.message ?? failure))
         } finally {
-          if (initial) setLoading(false)
+          if (initial && keyRef.current === key) setLoading(false)
         }
       }, [key])
 
       useEffect(() => {
         setDraft('')
-        setSession(null)
         stickBottomRef.current = true
-        void load(true)
+        const cached = remoteSessionCache.get(key)
+        // Stale-while-revalidate: show the last snapshot instantly instead of
+        // flashing 「正在连接远端会话…」 on every switch; only a first-ever open
+        // (nothing cached yet) waits for the round trip.
+        if (cached !== undefined) {
+          setSession(cached)
+          setLoading(false)
+          setError('')
+          void load(false)
+        } else {
+          setSession(null)
+          setLoading(true)
+          void load(true)
+        }
         const timer = setInterval(() => void load(false), 4500)
         return () => clearInterval(timer)
-      }, [load])
+      }, [load, key])
 
       useEffect(() => {
         const el = scrollRef.current
