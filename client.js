@@ -1631,6 +1631,9 @@ window.__ModuleLoader__.load({
       const [pinnedWorkspaces, setPinnedWorkspaces] = useState(() => readStoredIdSet(PINNED_WORKSPACES_STORAGE_KEY))
       const [hostPinned, setHostPinned] = useState(() => new Set())
       const [hostArchived, setHostArchived] = useState(() => new Set())
+      // `${peer}:${sessionId}` → an archive click is in flight / not yet reflected by a
+      // host snapshot. Lets the row disappear the instant it is clicked.
+      const [pendingArchived, setPendingArchived] = useState(() => new Set())
       const [liveStatusMap, setLiveStatusMap] = useState(() => new Map())
       const [initialView] = useState(readViewOptions)
       const [groupMode, setGroupMode] = useState(initialView.groupMode)
@@ -1773,6 +1776,36 @@ window.__ModuleLoader__.load({
         try { return source.subscribe(sync) } catch { return undefined }
       }, [workspaceSnapshot])
 
+      // Drop the optimistic 「archived」 marker as soon as the host/peer snapshot
+      // agrees, so the row's state stays authoritative (and a failed archive is
+      // reverted explicitly in archiveSession's catch).
+      useEffect(() => {
+        if (pendingArchived.size === 0) return
+        let next = null
+        for (const key of pendingArchived) {
+          const idx = key.indexOf(':')
+          if (idx < 0) continue
+          const peer = key.slice(0, idx)
+          const id = key.slice(idx + 1)
+          let real = false
+          if (peer === 'local') {
+            real = hostArchived.has(id)
+          } else {
+            const g = groups.find((item) => item.peer === peer)
+            if (g !== undefined) {
+              const all = [...(g.loose ?? [])]
+              for (const w of g.workspaces ?? []) for (const s of w.sessions ?? []) all.push(s)
+              real = all.some((s) => s.id === id && s.archived === true)
+            }
+          }
+          if (real) {
+            if (next === null) next = new Set(pendingArchived)
+            next.delete(key)
+          }
+        }
+        if (next !== null) setPendingArchived(next)
+      }, [pendingArchived, hostArchived, groups])
+
       useEffect(() => {
         if (sessionStatusSnapshot instanceof Map) {
           setLiveStatusMap(sessionStatusSnapshot)
@@ -1795,10 +1828,10 @@ window.__ModuleLoader__.load({
         noticeTimerRef.current = setTimeout(() => setNotice(null), 5000)
       }, [])
 
-      const runPeerAction = useCallback(async (peer, kind, payload = {}, silent = false) => {
+      const runPeerAction = useCallback(async (peer, kind, payload = {}, silent = false, options = null) => {
         try {
           const result = await api(`action/${kind}`, { peer, ...payload })
-          await refreshAll()
+          if (options?.refresh !== false) await refreshAll()
           return result
         } catch (failure) {
           if (!silent) showNotice(t('actionFailed', { message: String(failure?.message ?? failure) }))
@@ -1954,7 +1987,9 @@ window.__ModuleLoader__.load({
       // favorite list for cross-device quick access.
       const sessionFacts = (peer, session) => {
         const live = peer === 'local' ? liveStatusMap.get?.(session.id) : undefined
-        const archived = peer === 'local' ? hostArchived.has(session.id) : session.archived === true
+        const archived = pendingArchived.has(`${peer}:${session.id}`)
+          ? true
+          : (peer === 'local' ? hostArchived.has(session.id) : session.archived === true)
         const pinned = peer === 'local' ? (hostPinned.has(session.id) && !archived) : session.pinned === true
         const favoriteKey = `${peer}:${session.id}`
         const running = live?.running ?? session.running === true
@@ -2012,14 +2047,30 @@ window.__ModuleLoader__.load({
       }
 
       const archiveSession = async (group, session, facts, stopActivity = false) => {
+        const pendingKey = `${group.peer}:${session.id}`
+        const archiving = facts.archived !== true
+        const markPending = (on) => {
+          setPendingArchived((current) => {
+            if (on === current.has(pendingKey)) return current
+            const next = new Set(current)
+            if (on) next.add(pendingKey)
+            else next.delete(pendingKey)
+            return next
+          })
+        }
+        // Optimistic: the row leaves the list at the moment of the click instead of
+        // waiting for the archive RPC + the full workspace re-list.
+        if (archiving) markPending(true)
         try {
           if (group.peer === 'local' && pluginCtx?.uiWorkspace?.archiveSession) {
             await pluginCtx.uiWorkspace.archiveSession(session.id, { stopActivity })
           } else {
-            await runPeerAction(group.peer, facts.archived ? 'session-unarchive' : 'session-archive', { sessionId: session.id, stopActivity }, true)
+            await runPeerAction(group.peer, archiving ? 'session-archive' : 'session-unarchive', { sessionId: session.id, stopActivity }, true, { refresh: false })
           }
-          await refreshAll()
-          if (!stopActivity) {
+          // Re-list in the background — local takes ~0.5 s, a slow remote peer can
+          // take seconds; the click must not wait for any of it.
+          void refreshAll()
+          if (archiving && !stopActivity) {
             showNotice(t('archivedToast'), {
               label: t('unarchive'),
               run: async () => {
@@ -2028,6 +2079,7 @@ window.__ModuleLoader__.load({
             })
           }
         } catch (failure) {
+          if (archiving) markPending(false)
           const errCode = failure?.rpcError?.code ?? failure?.code ?? ''
           const activity = failure?.rpcError?.details?.activity ?? failure?.details?.activity ?? failure?.activity
           if (errCode === 'workspace/session-active' || errCode === 'workspace/sessions-active' || (Array.isArray(activity) && activity.length > 0)) {
@@ -2050,9 +2102,9 @@ window.__ModuleLoader__.load({
           if (group.peer === 'local' && pluginCtx?.uiWorkspace?.unarchiveSession) {
             await pluginCtx.uiWorkspace.unarchiveSession(session.id)
           } else {
-            await runPeerAction(group.peer, 'session-unarchive', { sessionId: session.id })
+            await runPeerAction(group.peer, 'session-unarchive', { sessionId: session.id }, false, { refresh: false })
           }
-          await refreshAll()
+          void refreshAll()
           showNotice(t('unarchivedToast'))
         } catch (failure) {
           showNotice(t('actionFailed', { message: String(failure?.message ?? failure) }))
