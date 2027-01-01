@@ -236,7 +236,8 @@ window.__ModuleLoader__.load({
       joinTsHint: 'Plug in the pairing code from the other computer. The plugin will automatically look for it over Tailscale (and LAN).',
       tsAdvancedPairOptions: 'Advanced: relay address / invite JSON (optional)',
       optionalLabel: 'optional',
-      tsNodeNoBridgeHint: '— Tailscale is online, but device-bridge port is not reachable (plugin not enabled on that PC or firewall blocking it)',
+      tsNodeNoBridgeHint: '— Tailscale is online, but device-bridge port is unreachable (plugin not running there or Windows firewall blocking)',
+      tsCopyFirewallCmd: 'Copy firewall fix',
       tsManualIpPlaceholder: 'Manual Tailscale IP, e.g. 100.115.90.127',
       tsCheckThisIp: 'Check this IP',
       tsNoNodesSeen: 'No other online Tailscale nodes were found on this network.',
@@ -547,7 +548,8 @@ window.__ModuleLoader__.load({
       joinTsHint: '填入对方电脑显示的配对码后点「配对」，插件会自动在 Tailscale 内网查找持有该配对码的电脑并直连。',
       tsAdvancedPairOptions: '高级选项：中转地址 / 邀请 JSON（跨网无 Tailscale 时可选）',
       optionalLabel: '可选',
-      tsNodeNoBridgeHint: '— Tailscale 在线，但探测不到设备桥端口（对端未启用插件、未启动插件服务，或系统防火墙拦截）',
+      tsNodeNoBridgeHint: '— Tailscale 在线，但探测不到设备桥端口（对端未启用插件，或 Windows 防火墙拦截）',
+      tsCopyFirewallCmd: '复制放行命令',
       tsManualIpPlaceholder: '手动填写对方 Tailscale IP，如 100.115.90.127',
       tsCheckThisIp: '检测此 IP',
       tsNoNodesSeen: '未在当前 Tailscale 网络发现其他在线节点（请确认本机 Tailscale 已连接并登录同一账号）。',
@@ -3253,6 +3255,14 @@ window.__ModuleLoader__.load({
             h('strong', { style: { color: T.text, fontWeight: 500 } }, n.hostname),
             h('span', { style: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' } }, n.ip),
             h('span', null, t('tsNodeNoBridgeHint')),
+            h(Btn, {
+              style: { ...S.btnSmall, height: 22, fontSize: 11 },
+              onClick: () => {
+                const cmd = 'netsh advfirewall firewall add rule name="DSH Device Bridge" dir=in action=allow protocol=TCP localport=51888-51911'
+                navigator.clipboard.writeText(cmd).catch(() => {})
+                setError('已复制防火墙放行命令！请在对方电脑用管理员身份打开 PowerShell 粘贴执行，然后回来点「刷新」。')
+              },
+            }, t('tsCopyFirewallCmd')),
           )),
           h('div', { style: { display: 'flex', gap: 6, marginTop: 8, alignItems: 'center' } },
             h('input', {
