@@ -743,7 +743,7 @@ export class DeviceBridge {
   /**
    * One sealed request. Transport policy, in strict priority order:
    *   1. WebRTC P2P data channel  — fastest; once open it carries zero provider traffic.
-   *   2. Service-provider tunnel URLs (ZeroNews etc.) — encrypted HTTP via the public
+   *   2. Provider / tunnel URLs (Tailscale Funnel, manual tunnel) — encrypted HTTP via the
    *      HTTPS endpoint, tried before any LAN hop that is not directly reachable.
    *   3. Pairing-time direct addresses / LAN HTTP.
    *   4. Self-hosted / operator relay long-poll — final fallback only.

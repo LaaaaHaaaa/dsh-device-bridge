@@ -13,10 +13,10 @@ const DEFAULT_SETTINGS = {
   relayUrl: '',
   relayToken: '',
   relayMode: 'self',
-  // Optional service-provider relay (ZeroNews tunnel or any public https URL
-  // that reaches this bridge's peer API). P2P always takes priority over it.
+  // Optional manual http(s) channel URL that reaches this bridge's peer API
+  // (e.g. your own Cloudflare Tunnel / frp / reverse proxy). P2P takes priority.
   providerUrl: '',
-  // Active third-party provider: 'auto' | 'zeronews' | 'tailscale' | 'relay'
+  // Active third-party provider: 'auto' | 'tailscale' | 'relay'
   providerKind: 'auto',
   // Tailscale connectivity mode: 'direct' (100.x.x.x mesh IP) | 'funnel'
   tailscaleMode: 'direct',
@@ -124,6 +124,7 @@ export class BridgeStore {
   }
 
   updateSettings(patch) {
+    if (patch && patch.providerKind === 'zeronews') patch = { ...patch, providerKind: 'auto' }
     const next = { ...this.state.settings }
     for (const [key, value] of Object.entries(patch ?? {})) {
       if (value === undefined) continue

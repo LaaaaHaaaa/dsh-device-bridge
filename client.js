@@ -171,7 +171,7 @@ window.__ModuleLoader__.load({
       join: 'Pair',
       joining: 'Pairing…',
       relay: 'Relay',
-      relayHint: 'Priority: P2P first, then the service-provider tunnel above, and only then this self-hosted relay.',
+      relayHint: 'Priority: P2P first, then Tailscale mesh/Funnel addresses, LAN direct addresses, and only then this self-hosted relay.',
       p2pHint: 'P2P is tried first: WebRTC data channels over STUN/TURN. If no direct candidate is found, the bridge falls back to the relay automatically.',
       relayMode: 'Relay type',
       relaySelf: 'Self-hosted',
@@ -186,49 +186,17 @@ window.__ModuleLoader__.load({
       providerNotLoggedIn: 'Not signed in',
       providerLoggingIn: 'Waiting for browser confirmation…',
       providerUnavailable: 'Client not installed',
-      providerPublicAddr: 'Public address',
       providerDevicesOnline: 'Devices online',
-      providerMonthlyTraffic: 'Monthly traffic',
-      providerTunnelTarget: 'Tunnel points to',
-      providerBridgeTitle: 'Use provider tunnel for Device Bridge',
-      providerBridgeActive: 'Active — tunnel points to this bridge',
-      providerBridgeOther: 'Tunnel points to {target}',
-      providerBridgeInactive: 'Not routed to Device Bridge',
-      providerBridgeHint: 'Routes the provider tunnel to the peer port of this plugin. P2P still takes priority for all traffic; the tunnel is only used to exchange signaling and as a fallback when NAT traversal fails.',
-      providerRouteToBridge: 'Route tunnel to Device Bridge',
-      providerRestoreRoute: 'Restore original target ({target})',
       providerRouteWarn: 'Routing will move the tunnel away from its current target. The previous target is saved and can be restored in one click.',
       providerConnect: 'Connect',
       providerStop: 'Stop connection',
-      providerPurge: 'Reset local settings',
       providerWorking: 'Working…',
-      providerTokenPlaceholder: 'Paste ZeroNews AuthToken (from Quick Start in console)',
-      providerTokenLabel: 'AuthToken',
-      providerBrowserLogin: 'Browser login',
-      providerOpenConsole: 'Open console',
-      providerInstallConnect: 'Install & connect',
-      providerMissing: 'ZeroNews works standalone without dsh-mobile-plugin. Paste an AuthToken or use browser login; if the client is not installed yet, clicking connect downloads the official binary automatically.',
       providerLoginPending: 'Browser login confirmation pending…',
       providerManualUrl: 'Manual tunnel / provider URL',
       providerManualHint: 'If you already have a public HTTPS address that reaches this bridge (e.g. another tunnel provider or self-hosted reverse proxy), paste it here as an additional provider route.',
       providerActionDone: 'Provider updated',
       providerStopConfirmTitle: 'Stop provider connection?',
       providerStopConfirm: 'The tunnel stops and Device Bridge stops using the provider until you reconnect.',
-      providerPurgeTitle: 'Reset local provider settings?',
-      providerPurgeConfirm: 'This signs out of ZeroNews locally, removes the local client config and clears saved tunnel routing. Cloud records are not deleted.',
-      plansDisclaimer: 'Plan benefits are as published by the provider; the console prevails.',
-      planFree: 'Free',
-      planPro: 'Personal Pro',
-      planProPlus: 'Personal Pro+',
-      planInUse: 'In use',
-      planSubscribe: 'Subscribe',
-      planUnlimited: 'Unlimited',
-      planBw: 'Bandwidth',
-      planTraffic: 'Traffic',
-      planDevices: 'Devices',
-      planTunnels: 'Tunnels',
-      planDomains: 'Domains',
-      planConc: 'Concurrency',
       wqCardTitle: 'Workspace query (AI)',
       wqExplain: 'Tell the AI in any chat prompt which workspaces hold the answers — e.g. "You can check workspace 工作区 其他 for server environment info". When the AI calls workspace_query, this machine automatically creates a research session inside that workspace, collects the materials and returns the findings back to the AI.',
       wqSendGuide: 'Send guide to current chat',
@@ -291,9 +259,7 @@ window.__ModuleLoader__.load({
       transportStep_relay: 'Self-hosted relay',
       providerSwitched: 'Switched to {name}',
       provManageBtn: 'Manage →',
-      provAutoExplain: 'Auto mode uses P2P whenever possible; for signaling & fallback it uses whichever provider below is connected and routed to this bridge (Tailscale mesh first, ZeroNews tunnel second). Click "Manage" on a tile or a segment above to configure it.',
-      providerBridgeHintShort: "Points the tunnel to this bridge's peer port. Traffic still uses P2P first — only signaling and fallback use the tunnel.",
-      planCompareToggle: 'Compare plans',
+      provAutoExplain: 'Auto mode always tries P2P first (zero provider quota). When Tailscale is connected, its mesh/Funnel addresses are shared with paired devices for signaling and fallback. Click "Manage" on a tile or a segment above to configure it.',
       tsNotInstalledSub: 'Tailscale client not found',
       tsInstallHint: 'Tailscale client is not installed on this machine. Install it (free), sign in, and return here to connect with one click.',
       tsDownloadBtn: 'Download Tailscale',
@@ -516,7 +482,7 @@ window.__ModuleLoader__.load({
       join: '配对',
       joining: '配对中…',
       relay: '中转',
-      relayHint: '传输优先级：P2P（不消耗流量）优先 → 上方服务商隧道 → 最后才回退到这里的自建中转。',
+      relayHint: '传输优先级：P2P（不消耗流量）优先 → Tailscale 组网/公网通道 → 局域网直连 → 最后才回退到这里的自建中转。',
       p2pHint: '优先尝试 P2P：通过 STUN/TURN 建立 WebRTC 数据通道；找不到直连候选时自动回退中转。',
       relayMode: '中转类型',
       relaySelf: '自建',
@@ -531,49 +497,17 @@ window.__ModuleLoader__.load({
       providerNotLoggedIn: '未登录',
       providerLoggingIn: '等待浏览器确认…',
       providerUnavailable: '客户端未安装',
-      providerPublicAddr: '公网地址',
       providerDevicesOnline: '认证设备',
-      providerMonthlyTraffic: '月流量',
-      providerTunnelTarget: '隧道指向',
-      providerBridgeTitle: '使用服务商隧道接入设备桥',
-      providerBridgeActive: '已生效 · 隧道指向设备桥',
-      providerBridgeOther: '隧道当前指向 {target}',
-      providerBridgeInactive: '尚未接入设备桥',
-      providerBridgeHint: '把服务商隧道指向本插件的互联端口。所有设备通信仍优先走 P2P（WebRTC 数据通道），只有信令交换与 P2P 失败时才走隧道，尽量不消耗服务商流量。',
-      providerRouteToBridge: '隧道指向设备桥',
-      providerRestoreRoute: '恢复原指向（{target}）',
       providerRouteWarn: '切换后现有隧道将改指设备桥，原目标已备份，可一键恢复。',
       providerConnect: '连接',
       providerStop: '停止连接',
-      providerPurge: '重置本机设置',
       providerWorking: '处理中…',
-      providerTokenPlaceholder: '粘贴 ZeroNews AuthToken（在控制台「快速开始」页复制）',
-      providerTokenLabel: 'AuthToken 连接',
-      providerBrowserLogin: '浏览器登录',
-      providerOpenConsole: '打开控制台',
-      providerInstallConnect: '安装并连接',
-      providerMissing: '服务商由本插件独立管理，不依赖移动插件。粘贴 AuthToken 或点「浏览器登录」即可；首次使用会自动下载官方 ZeroNews 客户端。',
       providerLoginPending: '等待浏览器完成登录确认…',
       providerManualUrl: '手动填写服务商通道地址',
       providerManualHint: '如果你已有能访问本机设备桥的公网 HTTPS 地址（其他穿透服务或自建反代），可以填在这里作为补充的“服务商”线路。',
       providerActionDone: '服务商配置已更新',
       providerStopConfirmTitle: '停止服务商连接？',
       providerStopConfirm: '隧道将停止，设备桥在重新连接前不再使用服务商线路。',
-      providerPurgeTitle: '重置本机服务商设置？',
-      providerPurgeConfirm: '将退出本机 ZeroNews 登录、删除本地客户端配置并清除已保存的隧道转发（需要系统管理员授权弹窗确认）。云端记录不会被删除。',
-      plansDisclaimer: '以上为服务商公开套餐权益，实际以控制台为准。',
-      planFree: '免费',
-      planPro: '个人 Pro',
-      planProPlus: '个人 Pro+',
-      planInUse: '正在使用',
-      planSubscribe: '去订阅',
-      planUnlimited: '不限',
-      planBw: '单隧道带宽',
-      planTraffic: '月流量',
-      planDevices: '认证设备',
-      planTunnels: '在线隧道',
-      planDomains: '域名名额',
-      planConc: '单隧道并发',
       wqCardTitle: 'AI 工作区查询',
       wqExplain: '在任意对话里用提示词告诉 AI 可以去哪些工作区查资料，例如「服务器环境你可以查询 工作区 其他」。AI 调用 workspace_query 后，目标机器会自动在对应工作区下新建一个会话收集资料，整理完成后直接把结果回传给 AI。',
       wqSendGuide: '发送指引到当前会话',
@@ -636,9 +570,7 @@ window.__ModuleLoader__.load({
       transportStep_relay: '自建中转',
       providerSwitched: '已切换为「{name}」',
       provManageBtn: '管理 →',
-      provAutoExplain: '自动模式下始终优先走 P2P；握手信令和兜底通道会自动选用已连接且已接入本桥的服务商（优先 Tailscale 组网，其次 ZeroNews 隧道）。点上方分段或卡片上的「管理」可单独配置。',
-      providerBridgeHintShort: '将隧道指向本机设备桥端口，优先 P2P，仅信令与兜底走隧道。',
-      planCompareToggle: '套餐对比',
+      provAutoExplain: '自动模式下始终优先走 P2P（不占流量）；当 Tailscale 连接后，会自动把它的组网/Funnel 地址共享给已配对设备用于信令与兜底。点上方分段或卡片上的「管理」可单独配置。',
       tsNotInstalledSub: '本机未安装 Tailscale 客户端',
       tsInstallHint: 'Tailscale 客户端尚未安装。安装并登录一次（免费），之后就能在这里一键连接，把多台电脑组成同一虚拟内网。',
       tsDownloadBtn: '下载 Tailscale',
@@ -3411,12 +3343,6 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Service-provider (中转服务商) card. Shows the account / tunnel / quota
-     * status of the ZeroNews client already running on this machine, and lets
-     * the user point the tunnel at the device bridge (so remote peers can
-     * reach this machine without any port-forwarding) or review plan limits.
-     */
-    /**
      * Unified transport & service-provider card with a segmented selector.
      * Only ONE provider panel renders at a time — no stacked flat cards.
      * Selecting a segment also sets settings.providerKind on the Host so the
@@ -3491,14 +3417,12 @@ window.__ModuleLoader__.load({
 
       const p = provider ?? {}
       const kind = p.kind ?? status?.settings?.providerKind ?? 'auto'
-      const zn = p.providers?.zeronews ?? {}
       const ts = p.providers?.tailscale ?? {}
       const gw = p.gateway ?? {}
       const p2p = p.p2p ?? {}
 
       const tabs = [
         { id: 'auto', label: t('provTabAuto'), sub: t('provTabAutoSub') },
-        { id: 'zeronews', label: 'ZeroNews', sub: zn.connected ? t('providerConnected') : (zn.available === false ? t('providerNotInstalledShort') : t('providerDisconnected')) },
         { id: 'tailscale', label: 'Tailscale', sub: ts.connected ? t('providerConnected') : (ts.installed === false ? t('providerNotInstalledShort') : t('providerStopped')) },
         { id: 'relay', label: t('provTabRelay'), sub: status?.settings?.relayUrl ? t('provTabRelayConfigured') : t('provTabRelayEmpty') },
       ]
@@ -3522,116 +3446,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { fontSize: 12.5, fontWeight: 500, color: T.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontFamily: mono ? 'ui-monospace, SFMono-Regular, Menlo, monospace' : 'inherit' }, title: typeof value === 'string' ? value : undefined }, value ?? '—'),
       )
 
-      const renderPlanCards = () => {
-        const account = zn.account ?? {}
-        const plans = [
-          { key: 'free', name: t('planFree'), price: '', bw: '1 Mbps', traffic: '1 GB', devices: 1, tunnels: 1, domains: 1, conc: 5, match: /免费|free/i },
-          { key: 'pro', name: t('planPro'), price: '¥22 / 月', bw: '5 Mbps', traffic: t('planUnlimited'), devices: 4, tunnels: 4, domains: 4, conc: 30, match: /pro$/i },
-          { key: 'proplus', name: t('planProPlus'), price: '¥69 / 月', bw: '10 Mbps', traffic: t('planUnlimited'), devices: 8, tunnels: 8, domains: 8, conc: 50, match: /pro\+|proplus/i },
-        ]
-        const currentPlan = plans.find((plan) => plan.match.test(String(account.planName ?? ''))) ?? plans[0]
-        return h('div', { style: { marginTop: 12 } },
-          h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap' } },
-            plans.map((plan) => {
-              const active = plan.key === currentPlan.key
-              return h('div', { key: plan.key, style: { flex: '1 1 0', minWidth: 170, border: `1.5px solid ${active ? T.brand : T.border}`, borderRadius: 10, padding: '10px 12px', background: active ? T.layer2 : T.layer1 } },
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-                  h('strong', { style: { fontSize: 12.5 } }, plan.name),
-                  plan.price ? h('span', { style: { fontSize: 11, color: T.sub } }, plan.price) : null,
-                  h('span', { style: { flex: 1 } }),
-                  h('button', {
-                    type: 'button', disabled: active,
-                    onClick: () => window.open(pnSubUrl(), '_blank', 'noopener'),
-                    style: { ...S.pill, cursor: active ? 'default' : 'pointer', border: 'none', background: active ? T.text : T.base, color: active ? T.base : T.text, fontWeight: active ? 600 : 500 },
-                  }, active ? t('planInUse') : t('planSubscribe')),
-                ),
-                h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '4px 10px', marginTop: 8, fontSize: 11, color: T.sub } },
-                  h('span', null, `${t('planBw')} `, h('b', { style: { color: T.text } }, plan.bw)),
-                  h('span', null, `${t('planTraffic')} `, h('b', { style: { color: T.text } }, plan.traffic)),
-                  h('span', null, `${t('planDevices')} `, h('b', { style: { color: T.text } }, String(plan.devices))),
-                  h('span', null, `${t('planTunnels')} `, h('b', { style: { color: T.text } }, String(plan.tunnels))),
-                  h('span', null, `${t('planDomains')} `, h('b', { style: { color: T.text } }, String(plan.domains))),
-                  h('span', null, `${t('planConc')} `, h('b', { style: { color: T.text } }, String(plan.conc))),
-                ),
-              )
-            }),
-          ),
-          h('div', { style: { ...S.small, marginTop: 5 } }, t('plansDisclaimer')),
-        )
-      }
-
-      const pnSubUrl = () => zn.subscribeUrl || 'https://user.zeronews.cc/user_center'
-
-      const renderZeronewsPanel = (compact = false) => {
-        const account = zn.account ?? {}
-        const traffic = zn.traffic ?? {}
-        const tunnel = zn.tunnel ?? null
-        const zg = zn.gateway ?? {}
-        const connected = zn.connected === true
-        const usedRatio = traffic.totalBytes > 0 && traffic.usedBytes >= 0 ? Math.min(100, Math.round(traffic.usedBytes / traffic.totalBytes * 100)) : 0
-        const pubUrl = zn.publicUrls?.[0] ?? (tunnel?.domain ? `https://${tunnel.domain}` : '')
-
-        return h('div', null,
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
-            h('div', { style: { width: 32, height: 32, borderRadius: 8, background: '#3d6bff', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: 13 } }, 'Z'),
-            h('div', null,
-              h('div', { style: { fontWeight: 600, fontSize: 13.5 } }, 'ZeroNews'),
-              h('div', { style: { fontSize: 11.5, color: T.sub, marginTop: 2 } }, `${account.planName || t('planFree')}${account.userTel ? ` · ${account.userTel}` : ''}`),
-            ),
-            h('span', { style: { flex: 1 } }),
-            h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: connected ? '#0f9d58' : T.sub } },
-              stateDot(connected ? dotOk : (zn.loginPending ? dotWarn : dotIdle)),
-              connected ? t('providerConnected') : (zn.available === false ? t('providerNotInstalledShort') : (zn.loginPending ? t('providerLoggingIn') : t('providerDisconnected'))),
-            ),
-          ),
-          zn.error ? h('div', { style: { ...S.small, color: T.err, marginTop: 8 } }, zn.error) : null,
-          zn.available === true ? h('div', { style: { marginTop: 12, padding: '10px 12px', borderRadius: 9, background: T.layer1, border: `1px solid ${T.border}` } },
-            h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))', gap: '10px 20px' } },
-              infoCell(t('providerPublicAddr'), pubUrl || '—', true),
-              infoCell(t('planBw'), tunnel?.bw ? `${tunnel.bw} Mbps` : '—'),
-              infoCell(t('providerMonthlyTraffic'), traffic.total ? `${traffic.used ?? '0 B'} / ${traffic.total}` : '—'),
-              infoCell(t('providerTunnelTarget'), tunnel?.local || '—', true),
-            ),
-            traffic.total && usedRatio > 0 ? h('div', { style: { height: 4, borderRadius: 999, background: T.layer2, marginTop: 9, overflow: 'hidden' } },
-              h('div', { style: { width: `${usedRatio}%`, height: '100%', background: usedRatio >= 90 ? T.err : T.brand } })) : null,
-          ) : null,
-
-          connected || kind === 'zeronews' ? h('div', { style: { marginTop: 12, padding: '10px 12px', borderRadius: 9, background: T.layer1, border: `1px solid ${T.border}` } },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-              h('strong', { style: { fontSize: 12 } }, t('providerBridgeTitle')),
-              zg.pointsToBridge ? pill(t('providerBridgeActive'), 'ok') : pill(zg.mode === 'other' ? t('providerBridgeOther', { target: zg.target || '—' }) : t('providerBridgeInactive'), 'warn'),
-              h('span', { style: { flex: 1 } }),
-              !zg.pointsToBridge && connected ? h(Btn, { variant: 'primary', style: S.btnSmall, disabled: busy !== '' || !zg.canRouteToBridge, onClick: () => void act('route', 'provider/route', {}) }, busy === 'route' ? t('providerWorking') : t('providerRouteToBridge')) : null,
-              zg.canRestore ? h(Btn, { style: S.btnSmall, disabled: busy !== '', onClick: () => void act('restore', 'provider/restore') }, busy === 'restore' ? t('providerWorking') : t('providerRestoreRoute', { target: zg.previousTarget })) : null,
-            ),
-            gatewayHint('zn'),
-          ) : null,
-
-          // Connect / auth controls (compact row)
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, flexWrap: 'wrap' } },
-            !connected ? h('input', { style: { ...S.input, flex: '1 1 220px', minWidth: 0 }, type: 'password', value: token, placeholder: t('providerTokenPlaceholder'), onChange: (e) => setToken(e.target.value) }) : null,
-            connected
-              ? h(Btn, { style: S.btnSmall, disabled: busy !== '', onClick: () => setConfirmAsk({ title: t('providerStopConfirmTitle'), description: t('providerStopConfirm'), confirmLabel: t('providerStop'), run: () => act('disconnect', 'provider/disconnect', { provider: 'zeronews' }) }) }, t('providerStop'))
-              : h(Btn, { variant: 'primary', style: S.btnSmall, disabled: busy !== '', onClick: () => void act('connect', 'provider/connect', { token, provider: 'zeronews' }) }, busy === 'connect' ? t('providerWorking') : t('providerConnect')),
-            !connected ? h(Btn, { style: S.btnSmall, disabled: busy !== '', onClick: () => void act('loginBrowser', 'provider/login-browser', { provider: 'zeronews' }) }, t('providerBrowserLogin')) : null,
-            h(Btn, { style: S.btnSmall, onClick: () => window.open(zn.consoleUrl || pnSubUrl(), '_blank', 'noopener') }, t('providerOpenConsole')),
-            connected ? h(Btn, { variant: 'danger', style: { ...S.btnSmall, marginLeft: 'auto' }, disabled: busy !== '', onClick: () => setConfirmAsk({ title: t('providerPurgeTitle'), description: t('providerPurgeConfirm'), confirmLabel: t('providerPurge'), danger: true, run: () => act('purge', 'provider/purge', { provider: 'zeronews' }) }) }, busy === 'purge' ? t('providerWorking') : t('providerPurge')) : null,
-          ),
-          zn.loginUrl && zn.loginPending ? h('div', { style: { ...S.small, marginTop: 6, color: T.warn } }, `${t('providerLoginPending')} `, h('a', { href: zn.loginUrl, target: '_blank', rel: 'noreferrer' }, zn.loginUrl)) : null,
-          zn.available === false ? h('p', { style: { ...S.hint, marginTop: 8 } }, zn.hint || t('providerMissing')) : null,
-
-          // Collapsible plan comparison so the page stays compact
-          h('div', { style: { marginTop: 10, borderTop: `1px solid ${T.border}`, paddingTop: 8 } },
-            h('button', { type: 'button', onClick: () => setShowPlanCompare((v) => !v), style: { background: 'none', border: 'none', padding: 0, fontSize: 12, color: T.sub, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 5 } },
-              h('span', { style: { display: 'inline-block', transform: showPlanCompare ? 'rotate(90deg)' : 'none', transition: 'transform .15s' } }, '▸'),
-              t('planCompareToggle'),
-            ),
-            showPlanCompare ? renderPlanCards() : null,
-          ),
-        )
-      }
-
-      const gatewayHint = () => h('p', { style: { ...S.hint, marginTop: 6, marginBottom: 0, fontSize: 11.5 } }, t('providerBridgeHintShort'))
+      const gatewayHint = () => null
 
       const renderTailscalePanel = () => {
         const installed = ts.installed !== false
@@ -3747,10 +3562,10 @@ window.__ModuleLoader__.load({
           ),
 
           // Segmented selector — 4 clean segments on one row
-          h('div', { role: 'tablist', 'aria-label': t('providerCardTitle'), style: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 4, background: T.layer1, border: `1px solid ${T.border}`, borderRadius: 11, padding: 4 } },
+          h('div', { role: 'tablist', 'aria-label': t('providerCardTitle'), style: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 4, background: T.layer1, border: `1px solid ${T.border}`, borderRadius: 11, padding: 4 } },
             tabs.map((tab) => {
               const active = kind === tab.id
-              const tabDot = tab.id === 'zeronews' ? (zn.connected ? dotOk : dotIdle) : tab.id === 'tailscale' ? (ts.connected ? dotOk : dotIdle) : tab.id === 'relay' ? (status?.settings?.relayUrl && status?.relay?.online ? dotOk : dotIdle) : (p2p.active > 0 ? dotOk : T.brand)
+              const tabDot = tab.id === 'tailscale' ? (ts.connected ? dotOk : dotIdle) : tab.id === 'relay' ? (status?.settings?.relayUrl && status?.relay?.online ? dotOk : dotIdle) : (p2p.active > 0 ? dotOk : T.brand)
               return h('button', {
                 key: tab.id, type: 'button', role: 'tab', 'aria-selected': active ? 'true' : 'false',
                 disabled: busy === 'select',
@@ -3781,24 +3596,10 @@ window.__ModuleLoader__.load({
 
           // Active provider detail panel (only the selected one renders)
           h('div', { role: 'tabpanel', style: { marginTop: 12, borderTop: `1px solid ${T.border}`, paddingTop: 14 } },
-            kind === 'zeronews' ? renderZeronewsPanel()
-              : kind === 'tailscale' ? renderTailscalePanel()
+            kind === 'tailscale' ? renderTailscalePanel()
               : kind === 'relay' ? renderRelayPanel()
               : h('div', null,
                   h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: 10 } },
-                    // Compact summary tile for ZeroNews in Auto mode
-                    h('div', { style: { padding: '10px 12px', borderRadius: 9, background: T.layer1, border: `1px solid ${T.border}` } },
-                      h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
-                        stateDot(zn.connected ? dotOk : dotIdle),
-                        h('strong', { style: { fontSize: 12.5 } }, 'ZeroNews'),
-                        h('span', { style: { fontSize: 11, color: T.sub } }, zn.connected ? t('providerConnected') : t('providerDisconnected')),
-                        h('span', { style: { flex: 1 } }),
-                        h('button', { type: 'button', onClick: () => void act('select', 'provider/select', { kind: 'zeronews' }), style: { background: 'none', border: 'none', color: T.brand, cursor: 'pointer', fontSize: 11.5 } }, t('provManageBtn')),
-                      ),
-                      h('div', { style: { fontSize: 11.5, color: T.sub, marginTop: 6, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-                        zn.gateway?.pointsToBridge ? `✓ ${t('providerBridgeActive')}` : `${t('providerTunnelTarget')}: ${zn.tunnel?.local || '—'}`,
-                      ),
-                    ),
                     // Compact summary tile for Tailscale in Auto mode
                     h('div', { style: { padding: '10px 12px', borderRadius: 9, background: T.layer1, border: `1px solid ${T.border}` } },
                       h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },

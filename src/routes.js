@@ -117,7 +117,7 @@ export function registerRoutes(ctx, bridge, logger = console) {
       }
       if (req.method === 'POST' && path === 'provider/login-browser') {
         const body = await readJson(req)
-        return { provider: await bridge.provider.browserLogin(String(body.provider ?? 'zeronews')) }
+        return { provider: await bridge.provider.browserLogin() }
       }
       if (req.method === 'POST' && path === 'provider/select') {
         const body = await readJson(req)
