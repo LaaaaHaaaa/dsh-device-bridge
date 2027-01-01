@@ -228,20 +228,37 @@ export class DeviceBridge {
         port: this.port ?? this.store.settings.listenPort,
         startedAt: this.startedAt,
       },
-      peers: this.store.peers.map((peer) => ({
-        id: peer.id,
-        name: peer.name,
-        platform: peer.platform ?? '',
-        fingerprint: peer.fingerprint,
-        addresses: peer.addresses ?? [],
-        relayUrl: peer.relayUrl ?? '',
-        pairedAt: peer.pairedAt,
-        lastSeenAt: peer.lastSeenAt ?? 0,
-        online: now - (peer.lastSeenAt ?? 0) < Math.max(90_000, (Number(this.store.settings.heartbeatSeconds) || 25) * 4_000),
-        transport: peer.transport ?? 'unknown',
-        latencyMs: peer.latencyMs ?? null,
-        p2p: this.p2p.state(peer.id),
-      })),
+      peers: this.store.peers.map((peer) => {
+        const online = now - (peer.lastSeenAt ?? 0) < Math.max(90_000, (Number(this.store.settings.heartbeatSeconds) || 25) * 4_000)
+        const p2pOpen = this.p2p.isOpen(peer.id)
+        // Determine the ACTUAL transport in use for outgoing calls (never report p2p unless the channel is open):
+        let activeTransport = 'unknown'
+        if (p2pOpen) activeTransport = 'p2p'
+        else if (peer.transport === 'provider') activeTransport = 'tunnel'
+        else if (peer.transport === 'relay') activeTransport = 'relay'
+        else if (peer.transport === 'direct') {
+          // Direct HTTP is in use — distinguish Tailscale mesh vs local LAN.
+          activeTransport = (peer.addresses ?? []).some((a) => /^https?:\/\/100\./.test(String(a))) ? 'tailscale' : 'direct'
+        } else if (online) {
+          if ((peer.addresses ?? []).some((a) => /^https?:\/\/100\./.test(String(a)))) activeTransport = 'tailscale'
+          else activeTransport = 'direct'
+        }
+        return {
+          id: peer.id,
+          name: peer.name,
+          platform: peer.platform ?? '',
+          fingerprint: peer.fingerprint,
+          addresses: peer.addresses ?? [],
+          relayUrl: peer.relayUrl ?? '',
+          pairedAt: peer.pairedAt,
+          lastSeenAt: peer.lastSeenAt ?? 0,
+          online,
+          transport: p2pOpen ? 'p2p' : (peer.transport ?? 'unknown'),
+          activeTransport: online ? activeTransport : 'offline',
+          latencyMs: peer.latencyMs ?? null,
+          p2p: this.p2p.state(peer.id),
+        }
+      }),
       settings: {
         relayUrl: this.store.settings.relayUrl,
         relayTokenSet: this.store.settings.relayToken !== '',

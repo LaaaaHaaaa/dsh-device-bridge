@@ -241,6 +241,14 @@ window.__ModuleLoader__.load({
       tsManualIpPlaceholder: 'Manual Tailscale IP, e.g. 100.115.90.127',
       tsCheckThisIp: 'Check this IP',
       tsNoNodesSeen: 'No other online Tailscale nodes were found on this network.',
+      connDirect: 'Direct',
+      connTunnel: 'Tunnel',
+      connRelay: 'Relay',
+      connDescP2P: 'WebRTC P2P encrypted direct channel — peer-to-peer, no relay traffic',
+      connDescTailscale: 'Tailscale mesh direct (WireGuard encrypted virtual LAN)',
+      connDescDirect: 'LAN / HTTP direct connection',
+      connDescTunnel: 'Provider tunnel channel',
+      connDescRelay: 'Forwarded through self-hosted relay server',
       queryDone: 'Collected materials from "{name}"',
       providerCardTitle: 'Service provider & transport',
       provTabAuto: 'Auto',
@@ -553,6 +561,14 @@ window.__ModuleLoader__.load({
       tsManualIpPlaceholder: '手动填写对方 Tailscale IP，如 100.115.90.127',
       tsCheckThisIp: '检测此 IP',
       tsNoNodesSeen: '未在当前 Tailscale 网络发现其他在线节点（请确认本机 Tailscale 已连接并登录同一账号）。',
+      connDirect: '直连',
+      connTunnel: '隧道',
+      connRelay: '中转',
+      connDescP2P: 'WebRTC P2P 点对点加密直连 · 不经中转，不占隧道流量',
+      connDescTailscale: '通过 Tailscale 组网直连（WireGuard 虚拟内网）',
+      connDescDirect: '局域网 / IP 直连通道',
+      connDescTunnel: '通过服务商隧道通道连接',
+      connDescRelay: '通过中转服务器转发连接',
       queryDone: '已从「{name}」收集到资料',
       providerCardTitle: '服务商与传输',
       provTabAuto: '自动',
@@ -1153,6 +1169,67 @@ window.__ModuleLoader__.load({
       } catch {
         return ''
       }
+    }
+
+    function PlatformGlyph({ platform, size = 15 }) {
+      const p = String(platform ?? '').toLowerCase()
+      if (p.includes('darwin') || p.includes('mac')) {
+        // Clean Apple logo silhouette (solid vector, crisp at 15px)
+        return h('svg', { width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true, style: { display: 'block' } },
+          h('path', {
+            d: 'M17.05 12.54c-.03-2.9 2.37-4.29 2.48-4.36-1.35-1.98-3.46-2.25-4.2-2.28-1.79-.18-3.49 1.05-4.4 1.05-.91 0-2.31-1.03-3.8-1-1.95.03-3.75 1.14-4.76 2.88-2.03 3.52-.52 8.74 1.46 11.6.97 1.4 2.12 2.97 3.64 2.92 1.46-.06 2.01-.94 3.77-.94 1.76 0 2.26.94 3.8.91 1.57-.03 2.56-1.43 3.52-2.83 1.11-1.62 1.57-3.19 1.6-3.27-.04-.02-3.09-1.19-3.12-4.68zM14.14 4.26c.8-.97 1.35-2.32 1.2-3.66-1.16.05-2.57.77-3.4 1.75-.75.86-1.4 2.24-1.23 3.56 1.3.1 2.62-.66 3.43-1.65z',
+            fill: 'currentColor',
+          }),
+        )
+      }
+      if (p.includes('win')) {
+        // Windows four-pane logo (clean 4 squares with thin gap like reference)
+        return h('svg', { width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true, style: { display: 'block' } },
+          h('path', { d: 'M3 5.4l7.8-1.05v7.4H3zM11.9 4.2L21 3v8.7h-9.1zM3 12.85h7.8v7.3L3 19.2zM11.9 12.85H21V21l-9.1-1.2z', fill: 'currentColor' }),
+        )
+      }
+      if (p.includes('linux') || p.includes('unix')) {
+        // Linux terminal / distro mark
+        return h('svg', { width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true, style: { display: 'block' } },
+          h('rect', { x: 2.5, y: 4, width: 19, height: 16, rx: 3, fill: 'none', stroke: 'currentColor', strokeWidth: 1.6 }),
+          h('path', { d: 'M7 9l3.5 3L7 15 M12.5 15h4', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        )
+      }
+      return h(DeviceGlyph, { size })
+    }
+
+    function ConnectionBadge({ mode, latencyMs, online, t }) {
+      const isOn = online !== false && mode !== 'offline'
+      // Visual mapping for connection channel
+      const meta = {
+        p2p: { label: 'P2P', color: '#16a34a', bg: 'rgba(22,163,74,.10)', desc: t('connDescP2P') },
+        tailscale: { label: 'Tailscale', color: '#0d9488', bg: 'rgba(13,148,136,.10)', desc: t('connDescTailscale') },
+        direct: { label: t('connDirect'), color: '#2563eb', bg: 'rgba(37,99,235,.10)', desc: t('connDescDirect') },
+        tunnel: { label: t('connTunnel'), color: '#7c3aed', bg: 'rgba(124,58,237,.10)', desc: t('connDescTunnel') },
+        relay: { label: t('connRelay'), color: '#d97706', bg: 'rgba(217,119,6,.12)', desc: t('connDescRelay') },
+      }[mode] ?? { label: t('connDirect'), color: '#8b949e', bg: 'transparent', desc: t('connDescDirect') }
+
+      const tone = !isOn ? { label: t('offline'), color: '#8b949e', bg: 'transparent' } : meta
+      const showLatency = isOn && typeof latencyMs === 'number' && Number.isFinite(latencyMs)
+      const title = isOn
+        ? `${tone.desc}${showLatency ? ` · ${Math.round(latencyMs)} ms` : ''}`
+        : t('offline')
+
+      return h('span', {
+        title,
+        'aria-label': title,
+        style: { display: 'inline-flex', alignItems: 'center', gap: 4, flex: '0 0 auto', fontSize: 10, lineHeight: '15px', whiteSpace: 'nowrap', paddingRight: 2 },
+      },
+        showLatency ? h('span', { style: { color: 'var(--dsw-alias-label-tertiary,#8b949e)', fontVariantNumeric: 'tabular-nums' } }, `${Math.round(latencyMs)} ms`) : null,
+        h('span', {
+          style: {
+            display: 'inline-flex', alignItems: 'center', height: 16, padding: '0 5px', borderRadius: 4,
+            fontSize: 9.5, fontWeight: 600, letterSpacing: '.2px',
+            color: tone.color,
+            background: isOn ? tone.bg : 'var(--dsw-alias-bg-layer-2,rgba(128,128,128,.12))',
+          },
+        }, tone.label),
+      )
     }
 
     function DeviceGlyph({ size = 15 }) {
@@ -2433,7 +2510,6 @@ window.__ModuleLoader__.load({
                     const collapsed = collapsedDevices[deviceKey] === true
                     const peerInfo = status?.peers?.find((peer) => peer.id === group.peer)
                     const isPeerOnline = peerInfo ? peerInfo.online === true : group.device?.online !== false
-                    const latency = group.peer === 'local' ? t('local') : isPeerOnline ? `${peerInfo?.latencyMs ?? group.device?.latencyMs ?? '—'} ms` : t('offline')
                     const searching = normalizedQuery !== ''
                     const rows = []
                     for (const workspace of group.workspaces) {
@@ -2466,9 +2542,13 @@ window.__ModuleLoader__.load({
                         },
                       },
                       h('span', { style: { color: 'var(--dsw-alias-label-secondary, #5b6573)', width: 11, display: 'inline-flex' } }, h(ChevronGlyph, { open: !collapsed })),
-                      h('span', { style: { color: 'var(--dsw-alias-label-secondary, #5b6573)' } }, h(DeviceGlyph)),
+                      h('span', { style: { color: 'var(--dsw-alias-label-primary,var(--dsw-alias-label-secondary,#5b6573))', display: 'inline-flex', flex: '0 0 auto', width: 16, justifyContent: 'center' } },
+                        h(PlatformGlyph, { platform: group.peer === 'local' ? (status?.device?.platform ?? '') : (peerInfo?.platform ?? group.device?.platform ?? ''), size: 14 }),
+                      ),
                       h('span', { style: { fontWeight: 600, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, group.device?.name ?? t('unknown')),
-                      h('span', { style: { fontSize: 10.5, color: 'var(--dsw-alias-state-success-primary, #22c55e)' } }, latency),
+                      group.peer === 'local'
+                        ? h('span', { style: { ...S.pill, height: 18, fontSize: 10, color: 'var(--dsw-alias-state-success-primary,#16a34a)', borderColor: 'transparent', background: 'rgba(22,163,74,.1)' } }, t('local'))
+                        : h(ConnectionBadge, { mode: peerInfo?.activeTransport ?? 'unknown', latencyMs: peerInfo?.latencyMs, online: isPeerOnline, t }),
                       h('button', {
                         type: 'button', className: 'dsb-icon-button', title: t('newSession'), 'aria-label': t('newSession'),
                         onClick: (event) => {
@@ -2995,8 +3075,9 @@ window.__ModuleLoader__.load({
                     h('div', { style: S.mono }, peer.id),
                   ),
                   h('td', { style: S.td },
-                    h(StatusPill, { ok: peer.online, text: peer.online ? t('online') : t('offline'), warn: !peer.online }),
-                    peer.p2p === 'p2p' ? h('span', { style: { ...S.pill, marginLeft: 6 } }, 'P2P') : null,
+                    h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6 } },
+                      h(ConnectionBadge, { mode: peer.activeTransport, latencyMs: peer.latencyMs, online: peer.online, t }),
+                    ),
                   ),
                   h('td', { style: { ...S.td, ...S.mono } }, peer.fingerprint),
                   h('td', { style: S.td }, fmtTime(peer.lastSeenAt, t)),
