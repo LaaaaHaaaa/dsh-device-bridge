@@ -1479,7 +1479,7 @@ window.__ModuleLoader__.load({
           setLiveStatusMap(sessionStatusSnapshot)
           return
         }
-        const source = pluginCtx?.get?.('uiSession')?.sessionStatus
+        const source = pluginCtx?.get?.('uiSession:sessionStatus') ?? pluginCtx?.get?.('uiSession')?.sessionStatus
         if (!source?.getSnapshot) return undefined
         const sync = () => setLiveStatusMap(source.getSnapshot())
         sync()
@@ -1773,8 +1773,9 @@ window.__ModuleLoader__.load({
 
       const markReadToggle = async (session, facts) => {
         try {
-          if (pluginCtx?.get?.('uiSession')?.sessionStatus?.mark) {
-            await pluginCtx.get('uiSession').sessionStatus.mark(session.id, !facts.unread)
+          const statusSvc = pluginCtx?.get?.('uiSession:sessionStatus') ?? pluginCtx?.get?.('uiSession')?.sessionStatus
+          if (statusSvc?.mark) {
+            await statusSvc.mark(session.id, !facts.unread)
           } else {
             await runPeerAction('local', 'session-read', { sessionId: session.id, unread: !facts.unread })
           }

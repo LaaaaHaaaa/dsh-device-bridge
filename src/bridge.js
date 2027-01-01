@@ -50,6 +50,25 @@ function isInside(root, candidate) {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
+/**
+ * Workspace main directory across DSH 0.3.x and 0.4.x:
+ * 0.4.0 (storage domain v3) removed `Workspace.path` and stores folders in the
+ * workspace's default environment (`registry.environments.mainDirectory(id)`),
+ * whereas 0.3.x exposes `workspace.path` directly.
+ */
+function workspaceMainDirectory(registry, workspace) {
+  if (workspace === undefined || workspace === null) return ''
+  if (typeof workspace.path === 'string' && workspace.path !== '') return workspace.path
+  const envId = workspace.defaultEnvironmentId
+  if (envId !== undefined && envId !== null && typeof registry?.environments?.mainDirectory === 'function') {
+    try {
+      const dir = registry.environments.mainDirectory(envId)
+      if (typeof dir === 'string' && dir !== '') return dir
+    } catch { /* ignore */ }
+  }
+  return ''
+}
+
 function textOfMessage(message) {
   const content = message?.content ?? message?.message?.content ?? []
   if (typeof content === 'string') return content
@@ -805,7 +824,7 @@ export class DeviceBridge {
   }
 
   async localWorkspaces() {
-    const records = await this.ctx.sessionQuery.listSessions()
+    const records = await this.ctx.sessionQuery.listSessions(AbortSignal.timeout(12_000))
     const recordMap = new Map(records.map((record) => [record.header.id, record]))
     const headerOrigin = new Map(records.map((record) => [record.header.id, record.header.origin]))
 
@@ -916,23 +935,31 @@ export class DeviceBridge {
       return right.updatedAt - left.updatedAt
     }
 
+    const cwdBySession = new Map()
+    for (const item of summaries.values()) {
+      if (typeof item.cwd === 'string' && item.cwd !== '') cwdBySession.set(item.sessionId, item.cwd)
+    }
     const workspaces = this.ctx.workspaceRegistry.list()
-      .filter((workspace) => !isInside(this.store.mirrorRoot, workspace.path))
       .map((workspace) => {
-      const headers = typeof workspace.sessionIds !== 'undefined'
+      const rawHeaders = typeof workspace.sessionIds !== 'undefined'
         ? workspace.sessionIds.map((id) => recordMap.get(id)?.header).filter((header) => header !== undefined)
-        : workspace.getSessionHeaders()
-      const sessions = headers.map((header) => {
+        : (typeof workspace.getSessionHeaders === 'function' ? workspace.getSessionHeaders() : [])
+      const mainPath = workspaceMainDirectory(registry, workspace)
+        || (rawHeaders.length > 0 ? (recordMap.get(rawHeaders[0].id)?.header?.cwd ?? '') : '')
+        || (rawHeaders.length > 0 ? (cwdBySession.get(rawHeaders[0].id) ?? '') : '')
+      if (mainPath !== '' && isInside(this.store.mirrorRoot, mainPath)) return null
+      const sessions = rawHeaders.map((header) => {
         const record = recordMap.get(header.id)
         return toSessionRow(header, record?.live)
       })
       return {
         id: workspace.id,
         title: workspace.title,
-        path: workspace.path,
+        path: mainPath,
         sessions: sessions.sort(sortSessions),
       }
       })
+      .filter((workspace) => workspace !== null)
     const grouped = new Set(workspaces.flatMap((workspace) => workspace.sessions.map((session) => session.id)))
     const loose = records
       .filter((record) => !grouped.has(record.header.id))
@@ -1008,7 +1035,9 @@ export class DeviceBridge {
     }
     const workspace = this.ctx.workspaceRegistry.get(workspaceId)
     if (workspace === undefined) throw new Error('找不到该工作区')
-    await workspace.setTitle(title.trim())
+    if (typeof workspace.setTitle === 'function') await workspace.setTitle(title.trim())
+    else if (typeof this.ctx.workspaceRegistry.rename === 'function') await this.ctx.workspaceRegistry.rename(workspaceId, title.trim())
+    else throw new Error('当前 DSH 版本不支持重命名工作区')
     return { ok: true }
   }
 
@@ -1098,7 +1127,7 @@ export class DeviceBridge {
 
   #allowedRoot(root) {
     const resolved = path.resolve(String(root ?? ''))
-    return this.ctx.workspaceRegistry.list().some((workspace) => isInside(workspace.path, resolved) && isInside(resolved, workspace.path))
+    return this.ctx.workspaceRegistry.list().some((workspace) => { const p = workspaceMainDirectory(this.ctx.workspaceRegistry, workspace); return p !== '' && isInside(p, resolved) })
   }
 
   #ignored(name) {
@@ -1407,11 +1436,11 @@ export class DeviceBridge {
           peerId,
           remoteWorkspaceId: remote.id,
           workspaceId: workspace.id,
-          path: workspace.path,
+          path: destination,
           title,
           fusedAt: Date.now(),
         })
-        out.push({ workspaceId: workspace.id, path: workspace.path, title })
+        out.push({ workspaceId: workspace.id, path: workspaceMainDirectory(this.ctx.workspaceRegistry, workspace) || destination, title })
       } catch (error) {
         this.logger.warn?.(`[device-bridge] cannot fuse workspace ${remote.title}: ${error?.message ?? error}`)
       }
@@ -1444,7 +1473,7 @@ export class DeviceBridge {
 
   /** Test/repair helper: remove every mirror workspace record this plugin made. */
   async cleanMirrors() {
-    const records = this.ctx.workspaceRegistry.list().filter((workspace) => isInside(this.store.mirrorRoot, workspace.path))
+    const records = this.ctx.workspaceRegistry.list().filter((workspace) => { const p = workspaceMainDirectory(this.ctx.workspaceRegistry, workspace); return p !== '' && isInside(this.store.mirrorRoot, p) })
     for (const workspace of records) {
       try {
         await this.ctx.workspaceRegistry.delete(workspace.id)

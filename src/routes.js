@@ -236,10 +236,11 @@ export function registerRoutes(ctx, bridge, logger = console) {
 
       if (req.method === 'POST' && path === 'session/prompt') {
         const body = await readJson(req)
-        if (body.peer === 'local') {
+        const peer = String(body.peer ?? 'local')
+        if (peer === 'local') {
           return bridge.sessionPrompt(String(body.sessionId ?? ''), String(body.text ?? ''), body.mode)
         }
-        return bridge.call(String(body.peer ?? ''), 'sessions.prompt', {
+        return bridge.call(peer, 'sessions.prompt', {
           sessionId: body.sessionId,
           text: body.text,
           mode: body.mode,
@@ -248,10 +249,11 @@ export function registerRoutes(ctx, bridge, logger = console) {
 
       if (req.method === 'POST' && path === 'session/create') {
         const body = await readJson(req)
-        if (body.peer === 'local') {
+        const peer = String(body.peer ?? 'local')
+        if (peer === 'local') {
           return bridge.sessionCreate({ workspaceId: body.workspaceId, cwd: body.cwd, text: body.text })
         }
-        return bridge.call(String(body.peer ?? ''), 'sessions.create', {
+        return bridge.call(peer, 'sessions.create', {
           workspaceId: body.workspaceId,
           cwd: body.cwd,
           text: body.text,
