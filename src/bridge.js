@@ -833,7 +833,6 @@ export class DeviceBridge {
             if (toSendBack.length > 0) {
               await this.#mailboxFetch(address, this.#sealPingEnvelope(peer), toSendBack, 2500).catch(() => {})
             }
-            this.store.touchPeer(peer.id, { lastSeenAt: Date.now() })
             if (!this.p2p.isOpen(peer.id) && this.p2p.state(peer.id) !== 'connecting') this.p2p.maybeInitiate(peer.id)
             break
           } catch { /* address unreachable from this side; try next */ }

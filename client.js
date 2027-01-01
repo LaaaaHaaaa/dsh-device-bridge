@@ -13,6 +13,8 @@ window.__ModuleLoader__.load({
   id: 'dsh-device-bridge',
   factory(require) {
     const React = require('react')
+    let ReactDOM = null
+    try { ReactDOM = require('react-dom') } catch { ReactDOM = null }
     const h = React.createElement
     let uiPrimitives = null
     try {
@@ -61,6 +63,7 @@ window.__ModuleLoader__.load({
       selection: null,
       pendingSelection: null,
       pendingPair: false,
+      activeRemoteSession: null,
       favorites: readStoredIdSet(FAVORITES_STORAGE_KEY),
       listeners: new Set(),
       emit(event) {
@@ -76,6 +79,20 @@ window.__ModuleLoader__.load({
         this.selection = selection
         this.pendingSelection = selection
         this.emit({ type: 'selection', selection })
+      },
+      openRemoteSession(payload) {
+        // payload: { peer, workspaceId, id, title, peerName, workspaceTitle }
+        this.activeRemoteSession = payload
+        bridgeUi.emit({ type: 'remote-session', active: payload })
+        try {
+          // Switch main area back to the normal Conversation panel (not the settings page).
+          pluginCtx?.layout?.selectPanel?.(null)
+        } catch { /* layout not ready */ }
+      },
+      closeRemoteSession() {
+        if (this.activeRemoteSession === null) return
+        this.activeRemoteSession = null
+        bridgeUi.emit({ type: 'remote-session', active: null })
       },
       requestPair() {
         this.pendingPair = true
@@ -250,6 +267,11 @@ window.__ModuleLoader__.load({
       connDescTunnel: 'Provider tunnel channel',
       connDescRelay: 'Forwarded through self-hosted relay server',
       reconnectingPeer: 'Connecting to this computer…',
+      closeRemoteView: 'Close',
+      workspacePathLabel: 'Working directory',
+      remoteThinking: 'Working on the remote computer…',
+      remoteComposerPlaceholder: 'Send a message to this remote session…',
+      remoteSentTo: 'Runs on',
       queryDone: 'Collected materials from "{name}"',
       providerCardTitle: 'Service provider & transport',
       provTabAuto: 'Auto',
@@ -571,6 +593,11 @@ window.__ModuleLoader__.load({
       connDescTunnel: '通过服务商隧道通道连接',
       connDescRelay: '通过中转服务器转发连接',
       reconnectingPeer: '正在连接该电脑…',
+      closeRemoteView: '收起',
+      workspacePathLabel: '工作目录',
+      remoteThinking: '对方电脑正在处理中…',
+      remoteComposerPlaceholder: '发送消息到这个远端会话…',
+      remoteSentTo: '运行于',
       queryDone: '已从「{name}」收集到资料',
       providerCardTitle: '服务商与传输',
       provTabAuto: '自动',
@@ -1749,13 +1776,19 @@ window.__ModuleLoader__.load({
       const openSession = (group, workspace, session) => {
         setSelectedKey(`${group.peer}:${session.id}`)
         if (group.peer === 'local') {
-          // uiWorkspace.openSession takes a SessionTarget (a plain session id
-          // or a subagent address), not a { sessionId } descriptor.
+          bridgeUi.closeRemoteSession()
           pluginCtx?.uiWorkspace?.openSession?.(session.id)
           return
         }
-        bridgeUi.select({ peer: group.peer, workspaceId: workspace.id, id: session.id })
-        pluginCtx?.layout?.selectPanel?.('device-bridge')
+        const peerInfo = (status?.peers ?? []).find((p) => p.id === group.peer)
+        bridgeUi.openRemoteSession({
+          peer: group.peer,
+          peerName: group.device?.name ?? peerInfo?.name ?? '远端电脑',
+          workspaceId: workspace.id,
+          workspaceTitle: workspace.title,
+          id: session.id,
+          title: session.title || t('untitledSession'),
+        })
       }
 
       // Unified view of pin / archive / running / pending-interaction facts for
@@ -2582,6 +2615,7 @@ window.__ModuleLoader__.load({
           }, h(PlusGlyph), t('addDevice')),
         ),
         renderCustomMenu(),
+        h(RemoteSessionOverlayHost, { t }),
         dialog?.kind === 'prompt'
           ? h(PromptDialog, { key: `${dialog.title}-${dialog.value}`, request: dialog, t, onClose: () => setDialog(null), onSubmit: (req, value) => req.onSubmit(req, value) })
           : dialog?.kind === 'confirm'
@@ -2643,6 +2677,280 @@ window.__ModuleLoader__.load({
 
     function SidebarBridge(props) {
       return h(SidebarErrorBoundary, props)
+    }
+
+    /** Find the main content panel container in the host layout to portal into. */
+    function findMainPanelContainer() {
+      if (typeof document === 'undefined') return null
+      // data-global-panel is omitted by React when value is undefined (local conversation),
+      // so prefer the layout's mainPanel class which is always present.
+      const byClass = document.querySelector('div[class*="_mainPanel"]')
+        ?? document.querySelector('div[data-global-panel]')
+        ?? document.querySelector('main')
+      if (byClass !== null && byClass.offsetWidth > 200) return byClass
+      // Geometric fallback: find the main content area to the right of the sidebar that fills the window height.
+      const candidates = [...document.querySelectorAll('div')].filter((el) => {
+        const r = el.getBoundingClientRect()
+        if (r.left < 200 || r.width < 300 || r.height < window.innerHeight * 0.8) return false
+        const st = window.getComputedStyle(el)
+        if (st.position === 'fixed') return false
+        return true
+      }).sort((a, b) => (a.getBoundingClientRect().width - b.getBoundingClientRect().width))
+      return candidates[0] ?? document.body
+    }
+
+    /** Host component rendered inside SidebarBridge that portals the native-looking remote session view. */
+    function RemoteSessionOverlayHost({ t }) {
+      const [active, setActive] = useState(bridgeUi.activeRemoteSession)
+      const [container, setContainer] = useState(() => findMainPanelContainer())
+
+      useEffect(() => bridgeUi.subscribe((event) => {
+        if (event.type === 'remote-session') setActive(bridgeUi.activeRemoteSession)
+      }), [])
+
+      useEffect(() => {
+        const id = setInterval(() => {
+          const found = findMainPanelContainer()
+          setContainer((prev) => (prev === found ? prev : found))
+        }, 800)
+        return () => clearInterval(id)
+      }, [])
+
+      // Close overlay when user clicks New Session / sidebar global nav / conversation tabs outside overlay.
+      useEffect(() => {
+        if (active === null || typeof document === 'undefined') return undefined
+        const onDocClick = (ev) => {
+          const targetEl = ev.target
+          if (!targetEl || typeof targetEl.closest !== 'function') return
+          // Keep clicks inside our overlay or inside the fused sidebar session rows.
+          const inOverlay = targetEl.closest('[data-dsb-remote-overlay]')
+          if (inOverlay) return
+          // If clicking a sidebar session row, openSession handler manages switching (remote opens new, local closes).
+          const inSessionRow = targetEl.closest('.dsb-session-wrap')
+          if (inSessionRow) return
+          // Clicking top New Session, native conversation tabs, or other sidebar controls closes overlay.
+          if (targetEl.closest('button, [role="button"], [role="tab"], a')) {
+            bridgeUi.closeRemoteSession()
+          }
+        }
+        document.addEventListener('click', onDocClick, true)
+        return () => document.removeEventListener('click', onDocClick, true)
+      }, [active])
+
+      // Close overlay automatically when the user selects a LOCAL session, starts a new local session,
+      // or switches to a global sidebar panel (plugins, etc.).
+      useEffect(() => {
+        if (active === null) return undefined
+        const check = () => {
+          try {
+            const snap = pluginCtx?.get?.('sessions')?.list?.getSnapshot?.()
+            const mainRow = Object.values(snap?.byId ?? {}).find((row) => (row.retainedBy?.mainView ?? 0) > 0)
+            // If the host now retains a different local mainView session (e.g. user clicked a native session or New Session),
+            // and it was not retained just as background before we opened the overlay, close the overlay.
+            if (mainRow !== undefined && bridgeUi.lastKnownLocalMainId !== mainRow.id) {
+              // Track it; only auto-close if the user explicitly navigated after open.
+              if (bridgeUi.overlayOpenedAt !== undefined && mainRow.id !== bridgeUi.overlayBaselineLocalId && performance.now() - bridgeUi.overlayOpenedAt > 600) {
+                bridgeUi.closeRemoteSession()
+              }
+            }
+          } catch { /* ignore */ }
+          try {
+            const panel = pluginCtx?.layout?.getSnapshot?.()?.activePanelId ?? pluginCtx?.layout?.activePanelId
+            if (panel === 'device-bridge') bridgeUi.closeRemoteSession()
+          } catch { /* ignore */ }
+        }
+        const timer = setInterval(check, 600)
+        return () => clearInterval(timer)
+      }, [active])
+
+      if (active === null || container === null || ReactDOM === null) return null
+      return ReactDOM.createPortal(h(RemoteNativeSessionView, { target: active, t }), container)
+    }
+
+    /** Native-style session conversation view for a session living on another paired computer. */
+    function RemoteNativeSessionView({ target, t }) {
+      const [session, setSession] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [error, setError] = useState('')
+      const [draft, setDraft] = useState('')
+      const [sending, setSending] = useState(false)
+      const scrollRef = useRef(null)
+      const stickBottomRef = useRef(true)
+      const key = `${target.peer}:${target.id}`
+
+      const load = useCallback(async (initial = false) => {
+        if (initial) setLoading(true)
+        try {
+          const data = await api(`session?peer=${encodeURIComponent(target.peer)}&id=${encodeURIComponent(target.id)}&max=120`)
+          setSession(data)
+          setError('')
+        } catch (failure) {
+          setError(String(failure?.message ?? failure))
+        } finally {
+          if (initial) setLoading(false)
+        }
+      }, [key])
+
+      useEffect(() => {
+        setDraft('')
+        stickBottomRef.current = true
+        bridgeUi.overlayOpenedAt = performance.now()
+        try {
+          const snap = pluginCtx?.get?.('sessions')?.list?.getSnapshot?.()
+          const row = Object.values(snap?.byId ?? {}).find((r) => (r.retainedBy?.mainView ?? 0) > 0)
+          bridgeUi.overlayBaselineLocalId = row?.id ?? ''
+        } catch { bridgeUi.overlayBaselineLocalId = '' }
+        void load(true)
+        const timer = setInterval(() => void load(false), 3500)
+        return () => clearInterval(timer)
+      }, [load])
+
+      useEffect(() => {
+        const el = scrollRef.current
+        if (el !== null && stickBottomRef.current) el.scrollTop = el.scrollHeight
+      }, [session?.messages?.length, session?.state?.running])
+
+      const send = async () => {
+        const text = draft.trim()
+        if (text === '' || sending) return
+        setSending(true)
+        stickBottomRef.current = true
+        try {
+          await api('session/prompt', { peer: target.peer, sessionId: target.id, text, mode: 'queue' }, 90_000)
+          setDraft('')
+          setTimeout(() => void load(false), 700)
+        } catch (failure) {
+          setError(String(failure?.message ?? failure))
+        } finally {
+          setSending(false)
+        }
+      }
+
+      const messages = session?.messages ?? []
+      const running = session?.state?.running === true
+
+      return h('div', {
+        'data-dsb-remote-overlay': 'true',
+        style: {
+          position: 'absolute', inset: 0, zIndex: 30,
+          display: 'flex', flexDirection: 'column',
+          background: 'var(--dsw-alias-bg-base,#fff)',
+          color: 'var(--dsw-alias-label-primary,#1f2328)',
+          fontFamily: 'inherit',
+        },
+        onClick: (e) => e.stopPropagation(),
+      },
+        // Top native-style header bar
+        h('div', {
+          style: {
+            flex: '0 0 auto', minHeight: 48, display: 'flex', alignItems: 'center', gap: 10, padding: '0 20px',
+            borderBottom: '1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.14))',
+          },
+        },
+          h('span', { style: { fontSize: 14, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+            session?.title && session.title !== '未命名会话' ? session.title : target.title),
+          h('span', {
+            style: { fontSize: 11, padding: '2px 7px', borderRadius: 5, background: 'var(--dsw-alias-bg-layer-2,rgba(128,128,128,.12))', color: 'var(--dsw-alias-label-secondary,#5b6573)', flex: '0 0 auto' },
+          }, `${target.peerName} · 远端`),
+          running ? h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-state-business-primary,#2f6fed)', flex: '0 0 auto' } }, t('statusRunning')) : null,
+          h('span', { style: { flex: 1 } }),
+          h('button', {
+            type: 'button',
+            onClick: () => void load(true),
+            title: t('refresh'),
+            style: { appearance: 'none', border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#5b6573)', cursor: 'pointer', fontSize: 12, padding: '5px 8px', borderRadius: 6 },
+          }, t('refresh')),
+          h('button', {
+            type: 'button',
+            onClick: () => bridgeUi.closeRemoteSession(),
+            title: t('closeRemoteView'),
+            style: { appearance: 'none', border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#5b6573)', cursor: 'pointer', fontSize: 12, padding: '5px 10px', borderRadius: 6, marginLeft: 4 },
+          }, t('closeRemoteView')),
+        ),
+
+        // Conversation scroll area
+        h('div', {
+          ref: scrollRef,
+          onScroll: (e) => {
+            const el = e.currentTarget
+            stickBottomRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 120
+          },
+          style: { flex: '1 1 auto', overflowY: 'auto', padding: '24px 24px 32px' },
+        },
+          h('div', { style: { maxWidth: 780, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 } },
+            session?.cwd ? h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-tertiary,#888)', display: 'flex', alignItems: 'center', gap: 6 } }, `${t('workspacePathLabel')}: ${session.cwd}`) : null,
+            loading && messages.length === 0
+              ? h('div', { style: { textAlign: 'center', padding: '60px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } }, t('loading'))
+              : null,
+            !loading && messages.length === 0
+              ? h('div', { style: { textAlign: 'center', padding: '60px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } }, t('sessionEmpty'))
+              : null,
+            messages.map((m, idx) => m.role === 'user'
+              ? h('div', { key: `${m.id ?? idx}:u`, style: { display: 'flex', justifyContent: 'flex-end' } },
+                  h('div', {
+                    style: {
+                      maxWidth: '82%', padding: '11px 15px', borderRadius: '16px 16px 4px 16px',
+                      background: 'var(--dsw-alias-bg-layer-2,var(--dsw-alias-interactive-bg-hover,#f0f2f5))',
+                      fontSize: 14, lineHeight: 1.65, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+                    },
+                  }, m.text),
+                )
+              : h('div', { key: `${m.id ?? idx}:a`, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                  h('div', { style: { fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary,#8b949e)' } }, 'DSH'),
+                  h('div', { style: { fontSize: 14, lineHeight: 1.75, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, m.text),
+                )),
+            running ? h('div', { style: { fontSize: 12.5, color: 'var(--dsw-alias-label-secondary,#8b949e)' } }, t('remoteThinking')) : null,
+            error !== '' ? h('div', { style: { fontSize: 12, color: T.err, padding: '8px 10px', borderRadius: 8, background: 'rgba(207,34,46,.08)' } }, error) : null,
+          ),
+        ),
+
+        // Composer area — native look
+        h('div', { style: { flex: '0 0 auto', padding: '0 24px 20px' } },
+          h('div', { style: { maxWidth: 780, margin: '0 auto' } },
+            h('div', {
+              style: {
+                border: '1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,#d8dee6))',
+                borderRadius: 20,
+                background: 'var(--dsw-alias-bg-layer-1,#fff)',
+                boxShadow: '0 4px 18px rgba(0,0,0,.05)',
+                padding: '12px 14px 10px 18px',
+              },
+            },
+              h('textarea', {
+                value: draft,
+                onChange: (e) => setDraft(e.target.value),
+                onKeyDown: (e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
+                    e.preventDefault()
+                    void send()
+                  }
+                },
+                placeholder: t('remoteComposerPlaceholder', { name: target.peerName }),
+                rows: 3,
+                style: {
+                  width: '100%', border: 'none', outline: 'none', resize: 'none', background: 'transparent',
+                  color: 'inherit', font: 'inherit', fontSize: 14, lineHeight: 1.6, minHeight: 64, boxSizing: 'border-box',
+                },
+              }),
+              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 8 } },
+                h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary,#999)' } }, `${t('remoteSentTo')}: ${target.peerName}`),
+                h('button', {
+                  type: 'button',
+                  disabled: sending || draft.trim() === '',
+                  onClick: () => void send(),
+                  style: {
+                    appearance: 'none', border: 'none', borderRadius: 999, width: 32, height: 32,
+                    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                    background: (sending || draft.trim() === '') ? 'var(--dsw-alias-bg-layer-3,#e5e9f0)' : 'var(--dsw-alias-state-business-primary,#2f6fed)',
+                    color: (sending || draft.trim() === '') ? 'var(--dsw-alias-label-tertiary,#999)' : '#fff',
+                    cursor: (sending || draft.trim() === '') ? 'default' : 'pointer', fontSize: 16, fontWeight: 700,
+                  },
+                }, '↑'),
+              ),
+            ),
+          ),
+        ),
+      )
     }
 
     function DevicesPage({ onClose }) {

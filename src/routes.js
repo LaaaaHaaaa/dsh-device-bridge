@@ -223,9 +223,39 @@ export function registerRoutes(ctx, bridge, logger = console) {
           }
           return { local, peers }
         }
-        const result = await bridge.call(peer, 'workspaces.list', {}, 8_000)
+        // Use longer RPC timeout (25s) + server-side stale-while-revalidate cache so a slow
+        // cross-network handshake (7-12s on Windows/Tailscale) never flashes an empty/error list.
+        bridge.remoteWsCache ??= new Map()
         const item = bridge.store.peer(peer)
-        return { peer, device: item === undefined ? null : { id: item.id, name: item.name, fingerprint: item.fingerprint }, ...result }
+        const deviceInfo = item === undefined ? null : { id: item.id, name: item.name, fingerprint: item.fingerprint }
+        const cached = bridge.remoteWsCache.get(peer)
+        const now = Date.now()
+        // Fresh cache (< 12s): return immediately with no network wait.
+        if (cached !== undefined && now - cached.at < 12_000) {
+          return { peer, device: deviceInfo, ...cached.data, cached: true }
+        }
+        // De-duplicate concurrent fetches for the same peer.
+        bridge.remoteWsInflight ??= new Map()
+        if (!bridge.remoteWsInflight.has(peer)) {
+          const p = bridge.call(peer, 'workspaces.list', {}, 26_000)
+            .then((data) => {
+              bridge.remoteWsCache.set(peer, { at: Date.now(), data })
+              return data
+            })
+            .finally(() => { bridge.remoteWsInflight.delete(peer) })
+          bridge.remoteWsInflight.set(peer, p)
+        }
+        try {
+          // If we have stale cache and the live fetch is taking > 4s, return cached immediately!
+          const inflight = bridge.remoteWsInflight.get(peer)
+          const timeoutGuard = new Promise((resolve) => setTimeout(() => resolve('__STALE_TIMEOUT__'), cached ? 3500 : 22_000))
+          const result = await Promise.race([inflight, timeoutGuard])
+          if (result !== '__STALE_TIMEOUT__') return { peer, device: deviceInfo, ...result }
+          return { peer, device: deviceInfo, ...cached.data, stale: true }
+        } catch (error) {
+          if (cached !== undefined) return { peer, device: deviceInfo, ...cached.data, stale: true }
+          throw error
+        }
       }
 
       if (req.method === 'GET' && path === 'session') {
