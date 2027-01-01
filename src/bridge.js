@@ -1,0 +1,1486 @@
+/**
+ * The device bridge runtime.
+ *
+ * Responsibilities:
+ *  - own this device's identity, paired peers, direct listener and relay client;
+ *  - expose a small encrypted RPC surface used by another device for workspace,
+ *    session, file and memory operations;
+ *  - expose the same operations to the browser half through the plugin routes.
+ *
+ * The browser never talks to a peer directly. All peer calls run inside the
+ * Host process, so a browser refresh cannot lose a pairing or a transfer.
+ */
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+
+import {
+  codeHash,
+  derivePairKey,
+  fingerprintOf,
+  pairProof,
+  randomPairingCode,
+  safeEqual,
+  sealEnvelope,
+  openEnvelope,
+} from './crypto.js'
+import { PeerServer } from './peer-server.js'
+import { RelayClient } from './relay-client.js'
+import { P2PManager } from './p2p.js'
+import { ProviderManager } from './providers.js'
+import { dshHome } from './store.js'
+
+const INVITE_TTL_MS = 10 * 60 * 1000
+const RPC_TIMEOUT_MS = 30_000
+const MAX_FILE_CHUNK = 512 * 1024
+const MAX_READ_BYTES = 2 * 1024 * 1024
+
+function safeName(value) {
+  return String(value ?? '')
+    .replace(/[\\/:*?"<>|]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80) || 'untitled'
+}
+
+function isInside(root, candidate) {
+  const rel = path.relative(path.resolve(root), path.resolve(candidate))
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+}
+
+function textOfMessage(message) {
+  const content = message?.content ?? message?.message?.content ?? []
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part
+      if (part?.type === 'text') return part.text ?? ''
+      if (part?.type === 'image') return '[图片]'
+      return ''
+    })
+    .filter((text) => text !== '')
+    .join('\n')
+}
+
+function collectNetworkAddresses(port) {
+  const out = []
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if (entry.family === 'IPv4' && entry.internal === false) out.push(`http://${entry.address}:${port}`)
+    }
+  }
+  return out
+}
+
+export class DeviceBridge {
+  constructor(ctx, store, logger = console) {
+    this.ctx = ctx
+    this.store = store
+    this.logger = logger
+    this.pendingInvites = new Map()
+    this.pendingCalls = new Map()
+    this.seenEnvelopes = new Map()
+    this.pendingPairPolls = new Map()
+    /** peerId -> Map<envelope id, receivedAt> for replay rejection. */
+    this.seenEnvelopes = new Map()
+    this.peerServer = new PeerServer({ bridge: this, logger })
+    this.relay = new RelayClient({ store, bridge: this, logger })
+    this.p2p = new P2PManager({ bridge: this, store, logger })
+    this.providerUrls = []
+    this.provider = new ProviderManager({ ctx, bridge: this, store, logger })
+    this.startedAt = Date.now()
+    this.lastHeartbeat = 0
+    this.heartbeatTimer = null
+    this.fuseTimer = null
+    this.fusing = false
+    this.engramCache = { at: 0, available: false }
+  }
+
+  async start() {
+    const port = await this.peerServer.start(Number(this.store.settings.listenPort) || 51888)
+    this.port = port
+    this.store.updateSettings({ listenPort: port })
+    this.relay.start()
+    this.p2p.start()
+    this.#startHeartbeat()
+    void this.provider.refresh(true).catch(() => {})
+    this.providerTimer = setInterval(() => void this.provider.refresh().catch(() => {}), 600_000)
+    this.providerTimer.unref?.()
+  }
+
+  async dispose() {
+    if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer)
+    this.heartbeatTimer = null
+    if (this.fuseTimer !== null) clearInterval(this.fuseTimer)
+    this.fuseTimer = null
+    if (this.providerTimer) clearInterval(this.providerTimer)
+    this.providerTimer = null
+    this.relay.stop()
+    this.p2p.stop()
+    await this.peerServer.stop()
+  }
+
+  #startHeartbeat() {
+    const seconds = Math.max(10, Number(this.store.settings.heartbeatSeconds) || 25)
+    const tick = async () => {
+      if (Date.now() - this.lastHeartbeat < seconds * 1000) return
+      this.lastHeartbeat = Date.now()
+      for (const peer of this.store.peers) {
+        try {
+          const started = Date.now()
+          await this.call(peer.id, 'ping', {}, 4000)
+          this.store.touchPeer(peer.id, { latencyMs: Date.now() - started })
+        } catch {
+          /* offline peers are expected; status shows the last seen time */
+        }
+      }
+    }
+    this.heartbeatTimer = setInterval(() => void tick(), 5000)
+    void tick()
+  }
+
+  #startAutoFuse() {
+    const tick = () => {
+      if (this.fusing) return
+      this.fusing = true
+      void this.autoFuse().finally(() => {
+        this.fusing = false
+      })
+    }
+    const timer = setTimeout(tick, 6000)
+    timer.unref?.()
+    this.fuseTimer = setInterval(tick, 5 * 60 * 1000)
+    this.fuseTimer.unref?.()
+  }
+
+  publicIdentity() {
+    const device = this.store.device
+    return {
+      id: device.id,
+      name: device.name,
+      platform: device.platform,
+      publicKey: device.publicKey,
+      fingerprint: fingerprintOf(device.publicKey),
+      version: 1,
+    }
+  }
+
+  addresses() {
+    return collectNetworkAddresses(this.port ?? this.store.settings.listenPort)
+  }
+
+  /** Public provider URLs the host currently accepts for this bridge's peer API. */
+  setProviderUrls(urls) {
+    this.providerUrls = Array.isArray(urls) ? urls.filter((url) => typeof url === 'string' && /^https?:\/\//.test(url)) : []
+  }
+
+  /** All addresses another device may try for this bridge: LAN first, then provider tunnels. */
+  allAddresses() {
+    const providerAddrs = this.providerShareableAddresses ?? []
+    return [...new Set([
+      ...this.addresses(),
+      ...this.providerUrls,
+      ...providerAddrs,
+      ...(this.store.settings.providerUrl ? [this.store.settings.providerUrl] : []),
+    ])]
+  }
+
+  status() {
+    const now = Date.now()
+    return {
+      device: {
+        ...this.publicIdentity(),
+        addresses: this.allAddresses(),
+        port: this.port ?? this.store.settings.listenPort,
+        startedAt: this.startedAt,
+      },
+      peers: this.store.peers.map((peer) => ({
+        id: peer.id,
+        name: peer.name,
+        platform: peer.platform ?? '',
+        fingerprint: peer.fingerprint,
+        addresses: peer.addresses ?? [],
+        relayUrl: peer.relayUrl ?? '',
+        pairedAt: peer.pairedAt,
+        lastSeenAt: peer.lastSeenAt ?? 0,
+        online: now - (peer.lastSeenAt ?? 0) < Math.max(90_000, (Number(this.store.settings.heartbeatSeconds) || 25) * 4_000),
+        transport: peer.transport ?? 'unknown',
+        latencyMs: peer.latencyMs ?? null,
+        p2p: this.p2p.state(peer.id),
+      })),
+      settings: {
+        relayUrl: this.store.settings.relayUrl,
+        relayTokenSet: this.store.settings.relayToken !== '',
+        relayMode: this.store.settings.relayMode,
+        listenPort: this.port ?? this.store.settings.listenPort,
+        memoryScopes: this.store.settings.memoryScopes,
+        autoSyncMemory: this.store.settings.autoSyncMemory,
+      },
+      relay: {
+        configured: this.relay.url !== '',
+        online: this.relay.online,
+        lastError: this.relay.lastError,
+      },
+      memory: {
+        available: this.engramCache.available,
+      },
+      mirrors: this.store.mirrors.length,
+      tools: ['device_list', 'device_workspaces', 'device_prompt', 'device_handoff', 'device_memory_sync', 'device_pull_workspace']
+        .filter((name) => this.ctx.tools?.get?.(name) !== undefined),
+      p2p: {
+        available: this.p2p.available !== false,
+        active: this.store.peers.filter((peer) => this.p2p.state(peer.id) === 'p2p').length,
+      },
+      provider: this.provider.snapshot(),
+    }
+  }
+
+  createInvite() {
+    this.#pruneInvites()
+    const pairId = randomUUID()
+    const code = randomPairingCode()
+    const invite = {
+      v: 1,
+      pairId,
+      device: { ...this.publicIdentity(), addresses: this.allAddresses(), port: this.port },
+      relayUrl: this.relay.url,
+      providerUrl: this.providerUrls[0] ?? this.store.settings.providerUrl ?? '',
+      expiresAt: Date.now() + INVITE_TTL_MS,
+    }
+    const pending = {
+      pairId,
+      code,
+      codeHash: codeHash(code),
+      invite,
+      createdAt: Date.now(),
+      expiresAt: invite.expiresAt,
+      owner: this.store.device.id,
+      state: 'waiting',
+    }
+    this.pendingInvites.set(pairId, pending)
+    if (this.relay.url !== '') {
+      this.relay
+        .pairCreate(pairId, pending.codeHash, invite)
+        .then(() => this.#startPairPoll(pending))
+        .catch((error) => {
+          this.logger.warn?.(`[device-bridge] pair create on relay failed: ${error?.message ?? error}`)
+        })
+    }
+    return {
+      pairId,
+      code,
+      relayUrl: this.relay.url,
+      addresses: this.allAddresses(),
+      expiresAt: invite.expiresAt,
+      invite,
+      inviteText: JSON.stringify(invite),
+    }
+  }
+
+  cancelInvite(pairId) {
+    if (pairId === undefined) {
+      this.pendingInvites.clear()
+      return true
+    }
+    return this.pendingInvites.delete(pairId)
+  }
+
+  activeInvite() {
+    this.#pruneInvites()
+    const pending = [...this.pendingInvites.values()][0]
+    if (pending === undefined) return null
+    return {
+      pairId: pending.pairId,
+      code: pending.code,
+      relayUrl: this.relay.url,
+      addresses: this.allAddresses(),
+      expiresAt: pending.expiresAt,
+      invite: pending.invite,
+      inviteText: JSON.stringify(pending.invite),
+      state: pending.state,
+    }
+  }
+
+  #pruneInvites() {
+    const now = Date.now()
+    for (const [id, pending] of this.pendingInvites) {
+      if (now > pending.expiresAt) this.pendingInvites.delete(id)
+    }
+  }
+
+  async #startPairPoll(pending) {
+    if (this.pendingPairPolls.has(pending.pairId)) return
+    const controller = new AbortController()
+    this.pendingPairPolls.set(pending.pairId, controller)
+    while (!controller.signal.aborted && this.pendingInvites.has(pending.pairId)) {
+      try {
+        const join = await this.relay.pairPull(pending.pairId, 25)
+        if (join === null) continue
+        const reply = await this.handlePairJoin(
+          { pairId: pending.pairId, codeHash: join.codeHash, device: join.device, proof: join.proof },
+          'relay',
+        )
+        await this.relay.pairReply(pending.pairId, reply)
+      } catch (error) {
+        if (controller.signal.aborted) return
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+      }
+    }
+    this.pendingPairPolls.delete(pending.pairId)
+  }
+
+  /** Owner side of a pairing join; direct and relay both land here. */
+  async handlePairJoin(body, transport = 'direct') {
+    const pairId = String(body?.pairId ?? '')
+    const pending = this.pendingInvites.get(pairId)
+    if (pending === undefined) return { ok: false, error: '配对邀请不存在或已过期' }
+    if (Date.now() > pending.expiresAt) {
+      this.pendingInvites.delete(pairId)
+      return { ok: false, error: '配对邀请已过期，请在原设备重新生成' }
+    }
+    if (!safeEqual(body?.codeHash ?? '', pending.codeHash)) {
+      return { ok: false, error: '配对码不正确' }
+    }
+    const device = body?.device
+    if (device === null || typeof device !== 'object' || typeof device.publicKey !== 'string') {
+      return { ok: false, error: '对方设备信息不完整' }
+    }
+    const key = derivePairKey({
+      pairId,
+      code: pending.code,
+      privateKey: this.store.device.privateKey,
+      publicKey: this.store.device.publicKey,
+      peerPublicKey: device.publicKey,
+    })
+    const expected = pairProof(key, 'joiner', pairId, device.id, this.store.device.id)
+    if (!safeEqual(body?.proof ?? '', expected)) {
+      return { ok: false, error: '设备密钥校验失败，请重新配对' }
+    }
+    const ownerProof = pairProof(key, 'owner', pairId, this.store.device.id, device.id)
+    const peer = {
+      id: device.id,
+      name: String(device.name ?? '未命名设备').slice(0, 60),
+      platform: String(device.platform ?? ''),
+      publicKey: device.publicKey,
+      fingerprint: fingerprintOf(device.publicKey),
+      key: key.toString('base64'),
+      addresses: Array.isArray(device.addresses) ? device.addresses.filter((a) => typeof a === 'string') : [],
+      relayUrl: this.relay.url,
+      pairedAt: Date.now(),
+      lastSeenAt: Date.now(),
+      transport,
+    }
+    this.store.addPeer(peer)
+    this.pendingInvites.delete(pairId)
+    pending.state = 'paired'
+    return {
+      ok: true,
+      owner: { ...this.publicIdentity(), addresses: this.allAddresses(), port: this.port },
+      relayUrl: this.relay.url,
+      proof: ownerProof,
+    }
+  }
+
+  /**
+   * Joiner side. Accepts a scanned invite JSON or `{ code, relayUrl }`, finds
+   * the invitation on the relay when needed, derives the same key, and stores
+   * the owner as a peer after verifying its proof.
+   */
+  async joinInvite({ code, relayUrl, invite } = {}) {
+    const pairingCode = String(code ?? '').replace(/[^A-Za-z0-9]/g, '').toUpperCase()
+    if (!/^[A-Z0-9]{8,20}$/.test(pairingCode)) throw new Error('配对码格式不正确，请从另一台电脑复制完整配对码')
+    let descriptor = invite
+    if (descriptor !== null && typeof descriptor === 'object' &&
+        descriptor.device === undefined && descriptor.invite !== null &&
+        typeof descriptor.invite === 'object') {
+      descriptor = descriptor.invite
+    }
+    if (descriptor === null || typeof descriptor !== 'object') {
+      const relay = this.relay
+      const oldUrl = this.store.settings.relayUrl
+      if (typeof relayUrl === 'string' && relayUrl.trim() !== '' && relayUrl.trim() !== oldUrl) {
+        this.store.updateSettings({ relayUrl: relayUrl.trim() })
+        relay.restart()
+      }
+      if (relay.url === '') throw new Error('没有邀请信息时，需要先填写中转地址或粘贴邀请内容')
+      descriptor = await this.#findInviteOnRelay(pairingCode)
+    }
+    if (descriptor === null || typeof descriptor !== 'object' || typeof descriptor.pairId !== 'string') {
+      throw new Error('邀请内容无效')
+    }
+    const owner = descriptor.device
+    if (owner === null || typeof owner !== 'object' || typeof owner.publicKey !== 'string') {
+      throw new Error('邀请中缺少对方设备公钥')
+    }
+    if (descriptor.expiresAt !== undefined && Date.now() > descriptor.expiresAt) {
+      throw new Error('邀请已过期，请在原设备重新生成')
+    }
+    const key = derivePairKey({
+      pairId: descriptor.pairId,
+      code: pairingCode,
+      privateKey: this.store.device.privateKey,
+      publicKey: this.store.device.publicKey,
+      peerPublicKey: owner.publicKey,
+    })
+    const device = { ...this.publicIdentity(), addresses: this.allAddresses(), port: this.port }
+    const proof = pairProof(key, 'joiner', descriptor.pairId, device.id, owner.id)
+    const request = {
+      pairId: descriptor.pairId,
+      codeHash: codeHash(pairingCode),
+      device,
+      proof,
+    }
+    let reply = null
+    const directAddresses = Array.isArray(owner.addresses) ? owner.addresses : []
+    for (const address of directAddresses) {
+      try {
+        const response = await fetch(`${String(address).replace(/\/+$/, '')}/v1/pair/join`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(request),
+          signal: AbortSignal.timeout(8000),
+        })
+        const data = await response.json()
+        if (data.ok === true) {
+          reply = data
+          break
+        }
+      } catch {
+        /* try the next address, then relay */
+      }
+    }
+    if (reply === null) {
+      if (this.relay.url === '') throw new Error('无法直连对方，且未配置中转')
+      const relayed = await this.relay.pairJoin({ ...request, pairId: descriptor.pairId })
+      reply = relayed?.reply ?? relayed
+    }
+    if (reply?.ok !== true) throw new Error(reply?.error ?? '对方拒绝了配对')
+    const expected = pairProof(key, 'owner', descriptor.pairId, owner.id, device.id)
+    if (!safeEqual(reply.proof ?? '', expected)) throw new Error('对方设备身份校验失败')
+    const peer = {
+      id: owner.id,
+      name: String(owner.name ?? '未命名设备').slice(0, 60),
+      platform: String(owner.platform ?? ''),
+      publicKey: owner.publicKey,
+      fingerprint: fingerprintOf(owner.publicKey),
+      key: key.toString('base64'),
+      addresses: Array.isArray(reply.owner?.addresses) ? reply.owner.addresses : directAddresses,
+      relayUrl: this.relay.url,
+      pairedAt: Date.now(),
+      lastSeenAt: Date.now(),
+      transport: 'direct',
+    }
+    this.store.addPeer(peer)
+    return { peer: { id: peer.id, name: peer.name, fingerprint: peer.fingerprint }, relayUrl: this.relay.url }
+  }
+
+  async #findInviteOnRelay(code) {
+    const response = await fetch(`${this.relay.url}/v1/pair/find`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(this.relay.token === '' ? {} : { 'x-relay-token': this.relay.token }) },
+      body: JSON.stringify({ codeHash: codeHash(code) }),
+      signal: AbortSignal.timeout(15_000),
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(data.error ?? `中转查询失败：HTTP ${response.status}`)
+    if (data.invite === undefined || data.invite === null) throw new Error('中转上没有找到这个配对码，请确认两台设备配置了同一个中转')
+    return data.invite
+  }
+
+  /** Resolve a peer key buffer. */
+  #keyOf(peer) {
+    const key = Buffer.from(peer.key ?? '', 'base64')
+    if (key.length !== 32) throw new Error('peer key is missing; pair again')
+    return key
+  }
+
+  /**
+   * Carry P2P signaling ONLY over non-P2P HTTP paths (provider tunnel, LAN
+   * direct, self-hosted relay) so `p2p.offer` never recurses back into the P2P
+   * data channel it is trying to establish.
+   */
+  async sendSignal(peerId, method, params = {}, timeoutMs = 25_000) {
+    const peer = this.store.peer(peerId)
+    if (peer === undefined) throw new Error('设备未配对')
+    const key = this.#keyOf(peer)
+    const rpcId = randomUUID()
+    const request = sealEnvelope({
+      from: this.store.device.id,
+      to: peer.id,
+      key,
+      body: { kind: 'request', rpcId, method, params },
+    })
+    const candidates = []
+    for (const address of [...this.providerUrls, this.store.settings.providerUrl, ...(peer.addresses ?? [])]) {
+      const clean = String(address ?? '').replace(/\/+$/, '')
+      if (clean !== '' && !candidates.includes(clean)) candidates.push(clean)
+    }
+    for (const address of candidates) {
+      try {
+        const response = await fetch(`${address}/v1/rpc`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(request),
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 12_000)),
+        })
+        if (!response.ok) continue
+        const envelope = await response.json()
+        const body = openEnvelope(envelope, key)
+        if (body.kind !== 'response' || body.rpcId !== rpcId) continue
+        if (body.ok !== true) {
+          const err = new Error(body.error ?? 'remote call failed')
+          if (body.code) err.code = body.code
+          if (Array.isArray(body.activity)) err.activity = body.activity
+          throw err
+        }
+        return body.result
+      } catch (error) {
+        // A well-formed remote refusal is final; do not replay signaling on
+        // another transport or retry loop. Network errors still try next URL.
+        if (error instanceof Error && error.message !== 'fetch failed' && error.name !== 'TimeoutError' && error.name !== 'AbortError' && !/ECONN|ENOTFOUND|EHOST/.test(error.message)) {
+          throw error
+        }
+      }
+    }
+    if (this.relay.url !== '') {
+      return this.callViaRelay(peer, key, rpcId, request, timeoutMs)
+    }
+    throw new Error('无法发送 P2P 信令：服务商/直连地址与中转均不可达')
+  }
+
+  async callViaRelay(peer, key, rpcId, request, timeoutMs) {
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingCalls.delete(rpcId)
+        reject(new Error(`「${peer.name}」在 ${Math.round(timeoutMs / 1000)} 秒内没有回应`))
+      }, timeoutMs)
+      this.pendingCalls.set(rpcId, {
+        resolve: (value) => { clearTimeout(timer); this.pendingCalls.delete(rpcId); resolve(value) },
+        reject: (error) => { clearTimeout(timer); this.pendingCalls.delete(rpcId); reject(error) },
+      })
+      this.relay.sendEnvelope(request).catch((error) => {
+        this.pendingCalls.get(rpcId)?.reject(error)
+      })
+    })
+    this.store.touchPeer(peer.id, { transport: 'relay' })
+    return result
+  }
+
+  /**
+   * One sealed request. Transport policy, in strict priority order:
+   *   1. WebRTC P2P data channel  — fastest; once open it carries zero provider traffic.
+   *   2. Service-provider tunnel URLs (ZeroNews etc.) — encrypted HTTP via the public
+   *      HTTPS endpoint, tried before any LAN hop that is not directly reachable.
+   *   3. Pairing-time direct addresses / LAN HTTP.
+   *   4. Self-hosted / operator relay long-poll — final fallback only.
+   * When a provider tunnel is configured and reachable, P2P is (re)established in
+   * the background so normal traffic leaves the provider's metered quota as soon
+   * as possible; the provider path then only carries signaling.
+   */
+  async call(peerId, method, params = {}, timeoutMs = RPC_TIMEOUT_MS) {
+    const peer = this.store.peer(peerId)
+    if (peer === undefined) throw new Error('设备未配对')
+    const key = this.#keyOf(peer)
+    const rpcId = randomUUID()
+    const request = sealEnvelope({
+      from: this.store.device.id,
+      to: peer.id,
+      key,
+      body: { kind: 'request', rpcId, method, params },
+    })
+
+    // 1. WebRTC data channel (preferred, does not consume provider quota).
+    if (this.p2p.isOpen(peer.id)) {
+      let reply
+      try {
+        reply = await this.p2p.request(peer.id, request, timeoutMs)
+      } catch {
+        /* fall through to HTTP paths */
+      }
+      if (reply !== undefined) {
+        const body = openEnvelope(reply, key)
+        if (body.kind === 'response' && body.rpcId === rpcId) {
+          this.store.touchPeer(peer.id, { transport: 'p2p' })
+          if (body.ok !== true) {
+          const err = new Error(body.error ?? 'remote call failed')
+          if (body.code) err.code = body.code
+          if (Array.isArray(body.activity)) err.activity = body.activity
+          throw err
+        }
+          return body.result
+        }
+      }
+    }
+    // Any non-P2P transport is a signal that P2P should be (re)established.
+    this.p2p.maybeInitiate(peer.id)
+
+    // Candidate HTTP endpoints in priority order. Provider public URLs come
+    // before raw LAN addresses so a configured provider is actually used.
+    const candidates = []
+    const push = (address, transport) => {
+      const clean = String(address ?? '').replace(/\/+$/, '')
+      if (clean !== '' && !candidates.some((item) => item.address === clean)) candidates.push({ address: clean, transport })
+    }
+    for (const url of this.providerUrls) push(url, 'provider')
+    if (this.store.settings.providerUrl) push(this.store.settings.providerUrl, 'provider')
+    for (const address of peer.addresses ?? []) push(address, 'direct')
+    const isProvider = (address) => address === this.store.settings.providerUrl || this.providerUrls.includes(address)
+    for (const candidate of candidates) {
+      let envelope = null
+      try {
+        const response = await fetch(`${candidate.address}/v1/rpc`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(request),
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 25_000)),
+        })
+        if (!response.ok) continue
+        envelope = await response.json()
+      } catch {
+        continue
+      }
+      let body
+      try {
+        body = openEnvelope(envelope, key)
+      } catch {
+        continue
+      }
+      if (body.kind !== 'response' || body.rpcId !== rpcId) continue
+      this.store.touchPeer(peer.id, { transport: isProvider(candidate.address) ? 'provider' : 'direct' })
+      // A well-formed remote refusal is final: never replay a side-effecting
+      // request over the relay just because the peer answered "no".
+      if (body.ok !== true) {
+          const err = new Error(body.error ?? 'remote call failed')
+          if (body.code) err.code = body.code
+          if (Array.isArray(body.activity)) err.activity = body.activity
+          throw err
+        }
+      return body.result
+    }
+
+    // Final fallback: relay long-poll.
+    if (this.relay.url === '') {
+      throw new Error(`无法连接「${peer.name}」：P2P 未建立，服务商/局域网地址不可达`)
+    }
+    return this.callViaRelay(peer, key, rpcId, request, timeoutMs)
+  }
+
+  /** Handle one inbound envelope; returns an envelope to send back when needed. */
+  async handleEnvelope(envelope, { transport = 'relay' } = {}) {
+    if (envelope === null || typeof envelope !== 'object' || envelope.to !== this.store.device.id) {
+      throw new Error('envelope is not addressed to this device')
+    }
+    const now = Date.now()
+    if (typeof envelope.ts !== 'number' || Math.abs(now - envelope.ts) > 5 * 60_000) {
+      throw new Error('envelope expired')
+    }
+    if (this.seenEnvelopes.has(envelope.id)) throw new Error('duplicate envelope')
+    this.seenEnvelopes.set(envelope.id, now)
+    if (this.seenEnvelopes.size > 4096) {
+      for (const [id, at] of this.seenEnvelopes) {
+        if (now - at > 10 * 60_000) this.seenEnvelopes.delete(id)
+      }
+    }
+    const peer = this.store.peer(envelope.from)
+    if (peer === undefined) throw new Error(`unknown peer ${String(envelope.from).slice(0, 40)}`)
+    if (!Number.isFinite(envelope.ts) || Math.abs(Date.now() - envelope.ts) > 5 * 60_000) {
+      throw new Error('envelope timestamp is outside the accepted window')
+    }
+    let seen = this.seenEnvelopes.get(peer.id)
+    if (seen === undefined) {
+      seen = new Map()
+      this.seenEnvelopes.set(peer.id, seen)
+    }
+    if (seen.has(envelope.id)) throw new Error('replayed envelope')
+    seen.set(envelope.id, Date.now())
+    if (seen.size > 2000) {
+      const cutoff = Date.now() - 10 * 60_000
+      for (const [id, at] of seen) {
+        if (at < cutoff) seen.delete(id)
+      }
+    }
+    const key = this.#keyOf(peer)
+    const body = openEnvelope(envelope, key)
+    this.store.touchPeer(peer.id, { transport })
+
+    if (body.kind === 'response') {
+      const pending = this.pendingCalls.get(body.rpcId)
+      if (pending === undefined) return undefined
+      if (body.ok === true) pending.resolve(body.result)
+      else {
+        const err = new Error(body.error ?? 'remote call failed')
+        err.code = body.code
+        err.activity = Array.isArray(body.activity) ? body.activity : undefined
+        pending.reject(err)
+      }
+      return undefined
+    }
+
+    if (body.kind !== 'request') throw new Error('unknown envelope body')
+    let result
+    try {
+      result = await this.dispatchRpc(body.method, body.params ?? {}, peer)
+      return sealEnvelope({
+        from: this.store.device.id,
+        to: peer.id,
+        key,
+        body: { kind: 'response', rpcId: body.rpcId, ok: true, result },
+      })
+    } catch (error) {
+      return sealEnvelope({
+        from: this.store.device.id,
+        to: peer.id,
+        key,
+        body: {
+          kind: 'response',
+          rpcId: body.rpcId,
+          ok: false,
+          error: String(error?.message ?? error),
+          ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+          ...(Array.isArray(error?.activity) ? { activity: error.activity } : {}),
+        },
+      })
+    }
+  }
+
+  /** The encrypted peer API. Every method is also reachable from the UI. */
+  async dispatchRpc(method, params, peer) {
+    switch (method) {
+      case 'ping':
+        return { pong: true, device: this.publicIdentity(), time: Date.now() }
+      case 'device.info':
+        return { device: { ...this.publicIdentity(), addresses: this.allAddresses(), port: this.port } }
+      case 'p2p.offer':
+        return this.p2p.handleOffer(peer.id, params)
+      case 'p2p.state':
+        return { state: this.p2p.state(peer.id), available: this.p2p.available !== false }
+      case 'workspaces.list':
+        return this.localWorkspaces()
+      case 'sessions.events':
+        return this.sessionEvents(params.sessionId, params.maxMessages)
+      case 'sessions.prompt':
+        return this.sessionPrompt(params.sessionId, params.text, params.mode)
+      case 'sessions.create':
+        return this.sessionCreate(params)
+      case 'sessions.rename':
+        return this.sessionRename(String(params.sessionId ?? ''), String(params.title ?? ''))
+      case 'sessions.fork':
+        return this.sessionFork(String(params.sessionId ?? ''))
+      case 'sessions.archive':
+        return this.sessionArchive(String(params.sessionId ?? ''), params.stopActivity === true)
+      case 'sessions.unarchive':
+        return this.sessionUnarchive(String(params.sessionId ?? ''))
+      case 'sessions.pin':
+        return this.sessionPin(String(params.sessionId ?? ''), params.pinned === true)
+      case 'sessions.read':
+        return this.sessionMarkRead(String(params.sessionId ?? ''), params.unread === true)
+      case 'workspaces.rename':
+        return this.workspaceRename(String(params.workspaceId ?? ''), String(params.title ?? ''))
+      case 'workspaces.delete':
+        return this.workspaceDelete(String(params.workspaceId ?? ''))
+      case 'workspaces.archiveAll':
+        return this.workspaceArchiveAll(String(params.workspaceId ?? ''))
+      case 'sessions.state':
+        return this.ctx.sessionController.state({ sessionId: params.sessionId }, AbortSignal.timeout(10_000))
+      case 'files.list':
+        return this.filesList(params.root, params.path)
+      case 'files.read':
+        return this.filesRead(params.root, params.path, params.maxBytes)
+      case 'files.chunk':
+        return this.filesChunk(params.root, params.path, params.offset, params.length)
+      case 'files.manifest':
+        return this.filesManifest(params.root)
+      case 'memory.export':
+        return this.memoryExport(params.scopes)
+      case 'memory.import':
+        return this.memoryImport(params.scope, params.data)
+      case 'memory.status':
+        return { available: await this.engramAvailable(true), scopes: this.store.settings.memoryScopes }
+      default:
+        throw new Error(`unknown peer method: ${method}`)
+    }
+  }
+
+  async localWorkspaces() {
+    const records = await this.ctx.sessionQuery.listSessions()
+    const recordMap = new Map(records.map((record) => [record.header.id, record]))
+    const headerOrigin = new Map(records.map((record) => [record.header.id, record.header.origin]))
+
+    // Read the session list through the same cached summary projections the
+    // native sidebar uses. `readTitleSnapshots()` folds titles from full
+    // session logs; on a profile with hundreds of sessions that meant reading
+    // all of them before the workspace list could render (and, with the 10s
+    // poll below, overlapping scans kept the Host busy indefinitely).
+    // Titles come from `projections.values.title`; a cold cache miss just
+    // yields the fallback title rather than delaying the whole list.
+    const summaries = new Map()
+    const metaById = new Map()
+    try {
+      const listed = await this.ctx.sessionController.list({}, AbortSignal.timeout(12_000))
+      for (const item of listed?.items ?? []) {
+        summaries.set(item.sessionId, item)
+        metaById.set(item.sessionId, item)
+      }
+    } catch (error) {
+      this.logger.warn?.(`[device-bridge] session summaries unavailable; serving untitled rows: ${error?.message ?? error}`)
+    }
+    const presentationOf = (id, createdAt) => {
+      // resolved after logMtimes is initialized below
+      return sessionPresentation(id, createdAt)
+    }
+
+    // `summary.updatedAt` comes from the projection cache's `lastPromptAt`
+    // and falls back to `createdAt` when a cache row has not been refreshed
+    // for the current format version (common on 0.2.x-era logs). Reading the
+    // session log directory's mtime is metadata-only (one stat per session,
+    // no decompression) and gives true "last active" ordering without reading
+    // any conversation content. Cache for 30s to keep the 10s poll cheap.
+    let logMtimes = new Map()
+    if (Date.now() - (this.logMtimeCache?.at ?? 0) > 30_000) {
+      const map = new Map()
+      try {
+        const root = path.join(dshHome(), 'sessions')
+        const projectDirs = await fs.promises.readdir(root, { withFileTypes: true })
+        const queue = []
+        for (const pd of projectDirs) {
+          if (!pd.isDirectory()) continue
+          queue.push(path.join(root, pd.name))
+        }
+        while (queue.length > 0) {
+          const dir = queue.shift()
+          let entries = []
+          try { entries = await fs.promises.readdir(dir, { withFileTypes: true }) } catch { continue }
+          for (const entry of entries) {
+            if (!entry.isDirectory()) continue
+            const sub = path.join(dir, entry.name)
+            try {
+              const st = await fs.promises.stat(sub)
+              if (st.mtimeMs > 0) map.set(entry.name, st.mtimeMs)
+            } catch { /* session dir vanished */ }
+          }
+        }
+      } catch {
+        /* custom session root — leave map empty */
+      }
+      this.logMtimeCache = { at: Date.now(), map }
+      logMtimes = map
+    } else {
+      logMtimes = this.logMtimeCache.map
+    }
+    const sessionPresentation = (id, createdAt) => {
+      const summary = summaries.get(id)
+      const projections = summary?.projections?.values ?? {}
+      const title = projections.title
+      const mtime = logMtimes.get(id)
+      const hasPrompt = summary?.projections?.values?.sessionListMetadata?.lastPromptAt != null
+        || (typeof title === 'string' && title !== '')
+        || (mtime !== undefined && mtime - createdAt > 2000)
+      return {
+        title: typeof title === 'string' && title !== '' ? title : '',
+        updatedAt: Math.max(summary?.updatedAt ?? 0, mtime ?? 0, createdAt),
+        running: summary?.running === true,
+        blank: summary?.blank === true && !hasPrompt,
+        origin: summary?.origin ?? headerOrigin.get(id),
+      }
+    }
+
+    const registry = this.ctx.workspaceRegistry
+    const archivedIds = [...(registry?.archivedSessionIds ?? [])]
+    const pinnedIds = [...(registry?.pinnedSessionIds ?? [])]
+    const pinnedSet = new Set(pinnedIds)
+    const archivedSet = new Set(archivedIds)
+    const pinRank = new Map(pinnedIds.map((id, index) => [id, index]))
+
+    const toSessionRow = (header, fallbackLive) => {
+      const presentation = presentationOf(header.id, header.createdAt)
+      return {
+        id: header.id,
+        title: presentation.title || (presentation.blank ? '' : '未命名会话'),
+        createdAt: header.createdAt,
+        updatedAt: presentation.updatedAt,
+        live: fallbackLive === true,
+        running: presentation.running,
+        blank: presentation.blank,
+        origin: presentation.origin,
+        pinned: !archivedSet.has(header.id) && pinnedSet.has(header.id),
+        archived: archivedSet.has(header.id),
+      }
+    }
+    // Keep pinned rows at the top of each group just like the native sidebar.
+    const sortSessions = (left, right) => {
+      if (left.pinned !== right.pinned) return left.pinned ? -1 : 1
+      if (left.pinned && right.pinned) return (pinRank.get(left.id) ?? 0) - (pinRank.get(right.id) ?? 0)
+      return right.updatedAt - left.updatedAt
+    }
+
+    const workspaces = this.ctx.workspaceRegistry.list()
+      .filter((workspace) => !isInside(this.store.mirrorRoot, workspace.path))
+      .map((workspace) => {
+      const headers = typeof workspace.sessionIds !== 'undefined'
+        ? workspace.sessionIds.map((id) => recordMap.get(id)?.header).filter((header) => header !== undefined)
+        : workspace.getSessionHeaders()
+      const sessions = headers.map((header) => {
+        const record = recordMap.get(header.id)
+        return toSessionRow(header, record?.live)
+      })
+      return {
+        id: workspace.id,
+        title: workspace.title,
+        path: workspace.path,
+        sessions: sessions.sort(sortSessions),
+      }
+      })
+    const grouped = new Set(workspaces.flatMap((workspace) => workspace.sessions.map((session) => session.id)))
+    const loose = records
+      .filter((record) => !grouped.has(record.header.id))
+      .map((record) => toSessionRow(record.header, record.live))
+      .sort(sortSessions)
+      .slice(0, 80)
+    return { workspaces, loose, archivedSessionIds: archivedIds, pinnedSessionIds: pinnedIds }
+  }
+
+  async sessionRename(sessionId, title) {
+    if (sessionId === '' || title.trim() === '') throw new Error('会话标题不能为空')
+    const result = await this.ctx.sessionController.rename(
+      { sessionId, title: title.trim() },
+      AbortSignal.timeout(30_000),
+    )
+    return result
+  }
+
+  async sessionFork(sessionId) {
+    if (sessionId === '') throw new Error('缺少会话 id')
+    return this.ctx.sessionController.fork({ sessionId }, AbortSignal.timeout(60_000))
+  }
+
+  async sessionArchive(sessionId, stopActivity = false) {
+    const registry = this.ctx.workspaceRegistry
+    try {
+      await registry.archiveSession(sessionId, stopActivity ? { stopActivity: true } : {})
+    } catch (error) {
+      const rpcCode = error?.rpcError?.code ?? error?.code
+      const activeCode = error?.name === 'WorkspaceActiveSessionError' || error?.name === 'WorkspaceArchiveError' && rpcCode === 'workspace/session-active' || rpcCode === 'workspace/session-active'
+      const wrapped = new Error(error?.rpcError?.message ?? error?.message ?? String(error))
+      wrapped.code = activeCode ? 'workspace/session-active' : (rpcCode ?? 'archive/failed')
+      const activity = error?.activity ?? error?.details?.activity ?? error?.rpcError?.details?.activity
+      wrapped.activity = Array.isArray(activity) ? activity : []
+      throw wrapped
+    }
+    return { archivedSessionIds: [...(registry.archivedSessionIds ?? [])] }
+  }
+
+  async sessionUnarchive(sessionId) {
+    const registry = this.ctx.workspaceRegistry
+    await registry.unarchiveSession(sessionId)
+    return { archivedSessionIds: [...(registry.archivedSessionIds ?? [])] }
+  }
+
+  async sessionPin(sessionId, pinned = true) {
+    const registry = this.ctx.workspaceRegistry
+    if (pinned) await registry.pinSession(sessionId)
+    else await registry.unpinSession(sessionId)
+    return { pinnedSessionIds: [...(registry.pinnedSessionIds ?? [])] }
+  }
+
+  async sessionMarkRead(sessionId, unread = false) {
+    const service = this.ctx.get?.('sessionStatus')
+    if (service === undefined) throw new Error('当前版本不支持会话未读标记')
+    let throughTurn = 0
+    try {
+      const snapshot = await this.ctx.sessionQuery.readSession(sessionId)
+      for (const event of snapshot.events ?? []) {
+        if (event.type === 'turn/end' && typeof event.data?.turn === 'number') throughTurn = Math.max(throughTurn, event.data.turn)
+      }
+    } catch {
+      /* mark without a known turn still records manualUnread */
+    }
+    await service.mark(sessionId, unread ? { type: 'unread' } : { type: 'read', throughTurn })
+    return { ok: true }
+  }
+
+  async workspaceRename(workspaceId, title) {
+    if (workspaceId === '' || title.trim() === '') throw new Error('工作区名称不能为空')
+    if (this.ctx.workspaceRegistry.list().some((candidate) => candidate.id !== workspaceId && candidate.title === title.trim())) {
+      throw new Error(`工作区名称「${title.trim()}」已存在`)
+    }
+    const workspace = this.ctx.workspaceRegistry.get(workspaceId)
+    if (workspace === undefined) throw new Error('找不到该工作区')
+    await workspace.setTitle(title.trim())
+    return { ok: true }
+  }
+
+  async workspaceDelete(workspaceId) {
+    if (workspaceId === '') throw new Error('缺少工作区 id')
+    await this.ctx.workspaceRegistry.delete(workspaceId)
+    return { deleted: true }
+  }
+
+  async workspaceArchiveAll(workspaceId) {
+    if (workspaceId === '') throw new Error('缺少工作区 id')
+    const workspace = this.ctx.workspaceRegistry.get(workspaceId)
+    if (workspace === undefined) throw new Error('找不到该工作区')
+    const archived = [...(this.ctx.workspaceRegistry.archivedSessionIds ?? [])]
+    const archiveSet = new Set(archived)
+    const archivedNow = []
+    for (const sessionId of workspace.sessionIds ?? []) {
+      if (archiveSet.has(sessionId)) continue
+      try {
+        await this.ctx.workspaceRegistry.archiveSession(sessionId, {})
+        archivedNow.push(sessionId)
+      } catch (error) {
+        if (error?.name === 'WorkspaceActiveSessionError') {
+          const wrapped = new Error('工作区中还有正在运行的会话，请先停止它们再归档')
+          wrapped.code = 'workspace/sessions-active'
+          throw wrapped
+        }
+        throw error
+      }
+    }
+    return { archived: archivedNow, archivedSessionIds: [...(this.ctx.workspaceRegistry.archivedSessionIds ?? [])] }
+  }
+
+  async sessionEvents(sessionId, maxMessages = 80) {
+    const snapshot = await this.ctx.sessionQuery.readSession(sessionId)
+    const messages = []
+    for (const event of snapshot.events) {
+      if (event.type !== 'user/message' && event.type !== 'assistant/message') continue
+      const text = textOfMessage(event.data)
+      if (text.trim() === '') continue
+      messages.push({
+        id: event.seq,
+        role: event.type === 'user/message' ? 'user' : 'assistant',
+        text,
+        time: event.time,
+      })
+    }
+    const sliced = messages.slice(-Math.max(1, Math.min(400, Number(maxMessages) || 80)))
+    let state = null
+    try {
+      state = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(8000))
+    } catch {
+      /* a cold session can still be read */
+    }
+    return {
+      sessionId,
+      title: (await this.ctx.sessionQuery.readTitle(sessionId))?.title ?? '未命名会话',
+      cwd: snapshot.session.cwd ?? '',
+      messages: sliced,
+      truncated: messages.length > sliced.length,
+      state,
+    }
+  }
+
+  async sessionPrompt(sessionId, text, mode = 'queue') {
+    const content = [{ type: 'text', text: String(text ?? '') }]
+    await this.ctx.sessionController.prompt({
+      requestId: `device-bridge-${randomUUID()}`,
+      sessionId,
+      mode: mode === 'steer' ? 'steer' : 'queue',
+      content,
+    }, AbortSignal.timeout(60_000))
+    return { accepted: true }
+  }
+
+  async sessionCreate({ workspaceId, cwd, text, agentPreset } = {}) {
+    const created = await this.ctx.sessionController.create({
+      ...(workspaceId === undefined || workspaceId === null ? {} : { workspaceId }),
+      ...(cwd === undefined || cwd === null || cwd === '' ? {} : { cwd }),
+      ...(agentPreset === undefined || agentPreset === null ? {} : { agentPreset }),
+    })
+    if (typeof text === 'string' && text.trim() !== '') {
+      await this.sessionPrompt(created.sessionId, text, 'queue')
+    }
+    return { sessionId: created.sessionId }
+  }
+
+  #allowedRoot(root) {
+    const resolved = path.resolve(String(root ?? ''))
+    return this.ctx.workspaceRegistry.list().some((workspace) => isInside(workspace.path, resolved) && isInside(resolved, workspace.path))
+  }
+
+  #ignored(name) {
+    return this.store.settings.fileIgnore.includes(name)
+  }
+
+  async filesList(root, relative = '') {
+    if (!this.#allowedRoot(root)) throw new Error('只能浏览已登记工作区内的文件')
+    const base = path.resolve(root)
+    const target = path.resolve(base, relative === '' ? '.' : relative)
+    if (!isInside(base, target)) throw new Error('路径越界')
+    const entries = await fs.promises.readdir(target, { withFileTypes: true })
+    const items = []
+    for (const entry of entries) {
+      if (this.#ignored(entry.name)) continue
+      const full = path.join(target, entry.name)
+      let size = 0
+      let mtime = 0
+      try {
+        const stat = await fs.promises.stat(full)
+        size = stat.size
+        mtime = stat.mtimeMs
+      } catch {
+        /* dangling link */
+      }
+      items.push({
+        name: entry.name,
+        path: path.relative(base, full).split(path.sep).join('/'),
+        dir: entry.isDirectory(),
+        size,
+        mtime,
+      })
+    }
+    items.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name))
+    return { root: base, path: path.relative(base, target).split(path.sep).join('/'), items }
+  }
+
+  async filesRead(root, relative, maxBytes = 256 * 1024) {
+    if (!this.#allowedRoot(root)) throw new Error('只能读取已登记工作区内的文件')
+    const base = path.resolve(root)
+    const target = path.resolve(base, relative)
+    if (!isInside(base, target)) throw new Error('路径越界')
+    const stat = await fs.promises.stat(target)
+    if (!stat.isFile()) throw new Error('不是文件')
+    const limit = Math.max(1, Math.min(Number(maxBytes) || 256 * 1024, MAX_READ_BYTES))
+    const handle = await fs.promises.open(target, 'r')
+    try {
+      const buffer = Buffer.alloc(Math.min(stat.size, limit))
+      await handle.read(buffer, 0, buffer.length, 0)
+      return {
+        path: relative,
+        size: stat.size,
+        truncated: stat.size > buffer.length,
+        data: buffer.toString('base64'),
+      }
+    } finally {
+      await handle.close()
+    }
+  }
+
+  async filesChunk(root, relative, offset = 0, length = MAX_FILE_CHUNK) {
+    if (!this.#allowedRoot(root)) throw new Error('只能读取已登记工作区内的文件')
+    const base = path.resolve(root)
+    const target = path.resolve(base, relative)
+    if (!isInside(base, target)) throw new Error('路径越界')
+    const stat = await fs.promises.stat(target)
+    if (!stat.isFile()) throw new Error('不是文件')
+    const start = Math.max(0, Number(offset) || 0)
+    const size = Math.max(1, Math.min(Number(length) || MAX_FILE_CHUNK, MAX_FILE_CHUNK))
+    const handle = await fs.promises.open(target, 'r')
+    try {
+      const buffer = Buffer.alloc(Math.min(size, Math.max(0, stat.size - start)))
+      await handle.read(buffer, 0, buffer.length, start)
+      return { data: buffer.toString('base64'), offset: start, size: stat.size }
+    } finally {
+      await handle.close()
+    }
+  }
+
+  async filesManifest(root) {
+    if (!this.#allowedRoot(root)) throw new Error('只能读取已登记工作区内的文件')
+    const base = path.resolve(root)
+    const files = []
+    let total = 0
+    const maxFiles = Number(this.store.settings.maxPullFiles) || 4000
+    const maxBytes = Number(this.store.settings.maxPullBytes) || 128 * 1024 * 1024
+
+    const walk = async (dir) => {
+      if (files.length >= maxFiles || total >= maxBytes) return
+      const entries = await fs.promises.readdir(dir, { withFileTypes: true })
+      for (const entry of entries) {
+        if (files.length >= maxFiles || total >= maxBytes) return
+        if (this.#ignored(entry.name)) continue
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          await walk(full)
+        } else if (entry.isFile()) {
+          const stat = await fs.promises.stat(full)
+          if (total + stat.size > maxBytes) return
+          total += stat.size
+          files.push({
+            path: path.relative(base, full).split(path.sep).join('/'),
+            size: stat.size,
+            mtime: stat.mtimeMs,
+          })
+        }
+      }
+    }
+    await walk(base)
+    return { root: base, files, totalBytes: total, truncated: files.length >= maxFiles || total >= maxBytes }
+  }
+
+  async engramOrigin() {
+    const webServer = this.webServer ?? this.ctx.webServer ?? this.ctx.get?.('webServer')
+    return webServer?.getOrigin?.() ?? null
+  }
+
+  async engramAvailable(force = false) {
+    if (!force && Date.now() - this.engramCache.at < 30_000) return this.engramCache.available
+    if (this.ctx.tools?.get?.('engram_export') !== undefined && this.ctx.tools?.get?.('engram_import') !== undefined) {
+      this.engramCache = { at: Date.now(), available: true }
+      return true
+    }
+    const origin = await this.engramOrigin()
+    if (origin === null) return false
+    try {
+      const response = await fetch(`${origin}/api/engram/health?scope=user`, {
+        signal: AbortSignal.timeout(4000),
+      })
+      this.engramCache = { at: Date.now(), available: response.ok }
+      return response.ok
+    } catch {
+      this.engramCache = { at: Date.now(), available: false }
+      return false
+    }
+  }
+
+  async memoryExport(scopes = this.store.settings.memoryScopes) {
+    const exportTool = this.ctx.tools?.get?.('engram_export')
+    if (exportTool !== undefined) {
+      const out = {}
+      for (const scope of scopes) {
+        const result = await exportTool.execute({ scope, format: 'json' }, {})
+        const match = String(result?.text ?? '').match(/(\/[^\s()]+\.json)/)
+        const directory = path.join(dshHome(), 'engram', 'exports')
+        let file = match?.[1]
+        if (file === undefined) {
+          try {
+            const names = (await fs.promises.readdir(directory))
+              .filter((name) => name.startsWith(`engram-${scope}-`) && name.endsWith('.json'))
+              .sort()
+            file = names.length === 0 ? undefined : path.join(directory, names[names.length - 1])
+          } catch {
+            file = undefined
+          }
+        }
+        if (file === undefined) throw new Error(`导出 ${scope} 记忆失败：找不到导出文件`)
+        out[scope] = JSON.parse(await fs.promises.readFile(file, 'utf8'))
+      }
+      return { exportedAt: Date.now(), scopes: out }
+    }
+    const origin = await this.engramOrigin()
+    if (origin === null) throw new Error('本机没有可用的 Web 服务')
+    const out = {}
+    for (const scope of scopes) {
+      const response = await fetch(`${origin}/api/engram/export?scope=${encodeURIComponent(scope)}&format=json`, {
+        signal: AbortSignal.timeout(20_000),
+      })
+      if (!response.ok) throw new Error(`导出 ${scope} 记忆失败：HTTP ${response.status}`)
+      out[scope] = await response.json()
+    }
+    return { exportedAt: Date.now(), scopes: out }
+  }
+
+  async memoryImport(scope, data) {
+    const importTool = this.ctx.tools?.get?.('engram_import')
+    if (importTool !== undefined) {
+      const directory = path.join(dshHome(), 'device-bridge', 'tmp')
+      await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 })
+      const file = path.join(directory, `import-${scope}-${randomUUID()}.json`)
+      await fs.promises.writeFile(file, JSON.stringify(data, null, 2), { mode: 0o600 })
+      try {
+        return await importTool.execute({ path: file, scope, format: 'json', dryRun: false }, {})
+      } finally {
+        await fs.promises.rm(file, { force: true })
+      }
+    }
+    const origin = await this.engramOrigin()
+    if (origin === null) throw new Error('本机没有可用的 Web 服务')
+    const response = await fetch(`${origin}/api/engram/import`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scope, data }),
+      signal: AbortSignal.timeout(60_000),
+    })
+    const body = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(body.error ?? `导入 ${scope} 记忆失败：HTTP ${response.status}`)
+    return body
+  }
+
+  /** Pull both configured memory scopes from a peer into this machine. */
+  async pullMemory(peerId, scopes = this.store.settings.memoryScopes) {
+    const remote = await this.call(peerId, 'memory.export', { scopes }, 90_000)
+    const report = {}
+    for (const scope of scopes) {
+      const payload = remote?.scopes?.[scope]
+      if (payload === undefined) continue
+      try {
+        report[scope] = await this.memoryImport(scope, payload)
+      } catch (error) {
+        report[scope] = { error: String(error?.message ?? error) }
+      }
+    }
+    return { direction: 'pull', scopes: report }
+  }
+
+  /** Push this machine's memory scopes to a peer. */
+  async pushMemory(peerId, scopes = this.store.settings.memoryScopes) {
+    const local = await this.memoryExport(scopes)
+    const report = {}
+    for (const scope of scopes) {
+      try {
+        report[scope] = await this.call(peerId, 'memory.import', { scope, data: local.scopes[scope] }, 90_000)
+      } catch (error) {
+        report[scope] = { error: String(error?.message ?? error) }
+      }
+    }
+    return { direction: 'push', scopes: report }
+  }
+
+  /** Copy one remote workspace into a local mirror directory. */
+  async pullWorkspace(peerId, workspaceId) {
+    const peer = this.store.peer(peerId)
+    if (peer === undefined) throw new Error('设备未配对')
+    const remote = await this.call(peerId, 'workspaces.list', {}, 60_000)
+    const list = Array.isArray(remote.workspaces) ? remote.workspaces : remote.workspaces?.workspaces ?? []
+    const workspace = list.find((item) => item.id === workspaceId)
+    if (workspace === undefined) throw new Error('对方没有这个工作区')
+    const manifest = await this.call(peerId, 'files.manifest', { root: workspace.path }, 120_000)
+    const destination = path.join(
+      this.store.mirrorRoot,
+      `${safeName(peer.name)}-${peer.id.slice(-6)}`,
+      safeName(workspace.title),
+    )
+    await fs.promises.mkdir(destination, { recursive: true })
+    let written = 0
+    let bytes = 0
+    for (const file of manifest.files ?? []) {
+      const target = path.join(destination, file.path)
+      if (!isInside(destination, target)) continue
+      await fs.promises.mkdir(path.dirname(target), { recursive: true })
+      const handle = await fs.promises.open(target, 'w')
+      try {
+        let offset = 0
+        while (offset < file.size) {
+          const chunk = await this.call(peerId, 'files.chunk', {
+            root: workspace.path,
+            path: file.path,
+            offset,
+            length: MAX_FILE_CHUNK,
+          }, 60_000)
+          const buffer = Buffer.from(chunk.data, 'base64')
+          if (buffer.length === 0) break
+          await handle.write(buffer, 0, buffer.length, offset)
+          offset += buffer.length
+          bytes += buffer.length
+        }
+      } finally {
+        await handle.close()
+      }
+      written += 1
+    }
+    return {
+      peerId,
+      workspaceId,
+      workspaceTitle: workspace.title,
+      destination,
+      files: written,
+      bytes,
+      truncated: manifest.truncated === true,
+    }
+  }
+
+  /**
+   * Make one remote workspace visible in the normal DSH sidebar by creating a
+   * local workspace record over its mirror directory. The title carries the
+   * device name so a fused list stays readable at a glance.
+   */
+  async fusePeerWorkspaces(peerId, workspaces = []) {
+    const peer = this.store.peer(peerId)
+    if (peer === undefined) return []
+    const out = []
+    for (const remote of workspaces) {
+      if (remote === null || typeof remote !== 'object' || typeof remote.title !== 'string') continue
+      const destination = path.join(
+        this.store.mirrorRoot,
+        `${safeName(peer.name)}-${peer.id.slice(-6)}`,
+        safeName(remote.title),
+      )
+      try {
+        await fs.promises.mkdir(destination, { recursive: true })
+        const title = `${peer.name} · ${remote.title}`
+        const workspace = await this.ctx.workspaceRegistry.create(destination, title)
+        if (workspace.title !== title) await workspace.setTitle(title)
+        this.store.addMirror({
+          peerId,
+          remoteWorkspaceId: remote.id,
+          workspaceId: workspace.id,
+          path: workspace.path,
+          title,
+          fusedAt: Date.now(),
+        })
+        out.push({ workspaceId: workspace.id, path: workspace.path, title })
+      } catch (error) {
+        this.logger.warn?.(`[device-bridge] cannot fuse workspace ${remote.title}: ${error?.message ?? error}`)
+      }
+    }
+    return out
+  }
+
+  async autoFuse() {
+    if (!this.store.settings.autoFuse) return
+    for (const peer of this.store.peers) {
+      if (Date.now() - (peer.lastSeenAt ?? 0) > 120_000) continue
+      try {
+        const remote = await this.call(peer.id, 'workspaces.list', {}, 20_000)
+        await this.fusePeerWorkspaces(peer.id, remote.workspaces ?? [])
+      } catch {
+        /* offline peers are expected; the next pass retries */
+      }
+    }
+  }
+
+  async unfusePeer(peerId) {
+    for (const mirror of this.store.removeMirrorsOfPeer(peerId)) {
+      try {
+        await this.ctx.workspaceRegistry.delete(mirror.workspaceId)
+      } catch {
+        /* a mirror the user already deleted is fine */
+      }
+    }
+  }
+
+  /** Test/repair helper: remove every mirror workspace record this plugin made. */
+  async cleanMirrors() {
+    const records = this.ctx.workspaceRegistry.list().filter((workspace) => isInside(this.store.mirrorRoot, workspace.path))
+    for (const workspace of records) {
+      try {
+        await this.ctx.workspaceRegistry.delete(workspace.id)
+      } catch {
+        /* already gone */
+      }
+    }
+    this.store.state.mirrors = []
+    this.store.save()
+    return { removed: records.length }
+  }
+
+  /**
+   * Hand a local session's recent context to a new session on the peer. This is
+   * the hive-style "ask the other machine to take over" path.
+   */
+  async handoff(peerId, sessionId, targetWorkspaceId, instruction = '') {
+    const local = await this.sessionEvents(sessionId, 40)
+    const transcript = local.messages
+      .map((message) => `${message.role === 'user' ? '用户' : '助手'}：${message.text}`)
+      .join('\n\n')
+    const prompt = [
+      '这是一段从另一台电脑接力过来的会话。请先阅读上下文，然后继续协助；如果没有额外指示，就总结当前进展并给出下一步。',
+      '',
+      `来源会话：${local.title}`,
+      `来源目录：${local.cwd}`,
+      '',
+      '--- 会话上下文 ---',
+      transcript.slice(-24_000),
+      '--- 上下文结束 ---',
+      instruction.trim() === '' ? '' : `\n接力指示：${instruction.trim()}`,
+    ].join('\n')
+    const created = await this.call(peerId, 'sessions.create', {
+      workspaceId: targetWorkspaceId,
+      text: prompt,
+    }, 90_000)
+    return { peerId, sessionId: created.sessionId, sourceSessionId: sessionId }
+  }
+}

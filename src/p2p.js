@@ -1,0 +1,277 @@
+/**
+ * Optional WebRTC data-channel transport.
+ *
+ * The relay is only a signaling path: once ICE completes, RPC frames travel
+ * directly between the two devices over an encrypted DTLS data channel. When
+ * NAT prevents a direct candidate the bridge falls back to its HTTP relay, so
+ * P2P is an upgrade rather than a prerequisite.
+ *
+ * `werift` is loaded dynamically so a profile that never establishes P2P does
+ * not pay its startup cost and a missing optional dependency degrades to the
+ * relay instead of failing the whole plugin.
+ */
+
+const P2P_CHANNEL = 'dsh-device-bridge'
+const ICE_TIMEOUT_MS = 5_000
+const OPEN_TIMEOUT_MS = 15_000
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function waitFor(predicate, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return true
+    await sleep(120)
+  }
+  return predicate()
+}
+
+export class P2PManager {
+  constructor({ bridge, store, logger = console }) {
+    this.bridge = bridge
+    this.store = store
+    this.logger = logger
+    this.connections = new Map()
+    this.states = new Map()
+    this.connecting = new Map()
+    this.available = null
+    this.timer = null
+  }
+
+  async load() {
+    if (this.available !== null) return this.available
+    try {
+      this.werift = await import('werift')
+      this.available = typeof this.werift.RTCPeerConnection === 'function'
+    } catch (error) {
+      this.available = false
+      this.logger.warn?.(`[device-bridge] P2P unavailable: ${error?.message ?? error}`)
+    }
+    return this.available
+  }
+
+  iceServers() {
+    const settings = this.store.settings
+    const servers = []
+    const stun = Array.isArray(settings.stunUrls) && settings.stunUrls.length > 0
+      ? settings.stunUrls
+      : ['stun:stun.l.google.com:19302', 'stun:stun.qq.com:3478']
+    for (const urls of stun) servers.push({ urls })
+    if (typeof settings.turnUrl === 'string' && settings.turnUrl !== '') {
+      servers.push({
+        urls: settings.turnUrl,
+        username: settings.turnUsername ?? '',
+        credential: settings.turnCredential ?? '',
+      })
+    }
+    return servers
+  }
+
+  state(peerId) {
+    return this.states.get(peerId) ?? 'off'
+  }
+
+  isOpen(peerId) {
+    const entry = this.connections.get(peerId)
+    return entry !== undefined && entry.channel.readyState === 'open'
+  }
+
+  /** True when a service-provider tunnel is configured: P2P should be kept warm aggressively. */
+  get providerPreferred() {
+    return this.bridge.providerUrls?.length > 0 || String(this.store.settings.providerUrl ?? '') !== ''
+  }
+
+  start() {
+    if (this.timer !== null) return
+    this.timer = setInterval(() => void this.#attemptAll(), 15_000)
+    void this.#attemptAll()
+  }
+
+  /**
+   * Kick a P2P attempt from the initiating side only (the lower device id avoids
+   * WebRTC offer glare). Safe to call on every RPC: it is a no-op once open.
+   */
+  maybeInitiate(peerId) {
+    if (this.isOpen(peerId) || this.connecting.has(peerId)) return
+    const peer = this.store.peer(peerId)
+    if (peer === undefined) return
+    if (this.store.device.id >= peer.id) return
+    void this.ensure(peerId).catch(() => {})
+  }
+
+  stop() {
+    if (this.timer !== null) clearInterval(this.timer)
+    this.timer = null
+    for (const peerId of [...this.connections.keys()]) this.close(peerId)
+  }
+
+  async #attemptAll() {
+    if (!(await this.load())) return
+    for (const peer of this.store.peers) {
+      if (peer.online === false) continue
+      if (peer.lastSeenAt !== undefined && Date.now() - peer.lastSeenAt > 120_000) continue
+      // The lower device id initiates, which avoids glare when both sides
+      // discover the same peer at the same time.
+      if (this.store.device.id >= peer.id) continue
+      if (this.isOpen(peer.id) || this.connecting.has(peer.id)) continue
+      void this.ensure(peer.id).catch(() => {})
+    }
+  }
+
+  async ensure(peerId) {
+    if (this.isOpen(peerId)) return true
+    if (this.connecting.has(peerId)) return this.connecting.get(peerId)
+    const promise = this.#connect(peerId)
+      .catch((error) => {
+        this.states.set(peerId, 'failed')
+        throw error
+      })
+      .finally(() => this.connecting.delete(peerId))
+    this.connecting.set(peerId, promise)
+    return promise
+  }
+
+  async #connect(peerId) {
+    if (!(await this.load())) throw new Error('P2P transport is unavailable')
+    const peer = this.store.peer(peerId)
+    if (peer === undefined) throw new Error('device is not paired')
+    this.states.set(peerId, 'connecting')
+    const pc = new this.werift.RTCPeerConnection({ iceServers: this.iceServers() })
+    const channel = pc.createDataChannel(P2P_CHANNEL, { ordered: true })
+    this.#wire(peerId, pc, channel)
+    try {
+      const offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+      await waitFor(() => pc.iceGatheringState === 'complete', ICE_TIMEOUT_MS)
+      const local = pc.localDescription
+      // Call ONLY the signaling RPC over the current non-P2P transport so this
+      // initial offer never loops back into `this.p2p.request()` recursively.
+      const answer = await this.bridge.sendSignal(peerId, 'p2p.offer', { sdp: local })
+      if (answer?.sdp === undefined) throw new Error('peer did not return a P2P answer')
+      await pc.setRemoteDescription(new this.werift.RTCSessionDescription(answer.sdp))
+      const opened = await waitFor(() => channel.readyState === 'open', OPEN_TIMEOUT_MS)
+      if (!opened) throw new Error('P2P data channel did not open')
+    } catch (error) {
+      if (this.connections.get(peerId) !== undefined && !this.isOpen(peerId)) this.close(peerId)
+      throw error
+    }
+    this.states.set(peerId, 'p2p')
+    this.store.touchPeer(peerId, { transport: 'p2p' })
+    return true
+  }
+
+  async handleOffer(peerId, params) {
+    if (!(await this.load())) throw new Error('P2P transport is unavailable')
+    this.states.set(peerId, 'connecting')
+    const pc = new this.werift.RTCPeerConnection({ iceServers: this.iceServers() })
+    pc.ondatachannel = (event) => {
+      this.#wire(peerId, pc, event.channel)
+    }
+    try {
+      await pc.setRemoteDescription(new this.werift.RTCSessionDescription(params.sdp))
+      const answer = await pc.createAnswer()
+      await pc.setLocalDescription(answer)
+      await waitFor(() => pc.iceGatheringState === 'complete', ICE_TIMEOUT_MS)
+      return { sdp: pc.localDescription }
+    } catch (error) {
+      try { await pc.close() } catch { /* ignore */ }
+      if (this.states.get(peerId) === 'connecting') this.states.set(peerId, 'off')
+      throw error
+    }
+  }
+
+  #wire(peerId, pc, channel) {
+    const entry = { pc, channel, pending: new Map() }
+    this.connections.set(peerId, entry)
+    const cleanup = () => {
+      if (this.connections.get(peerId) === entry) this.connections.delete(peerId)
+      if (this.states.get(peerId) === 'p2p') this.states.set(peerId, 'off')
+      for (const reject of entry.pending.values()) reject(new Error('P2P connection closed'))
+      entry.pending.clear()
+    }
+    pc.onconnectionstatechange = () => {
+      const state = pc.connectionState
+      if (state === 'failed' || state === 'closed' || state === 'disconnected') cleanup()
+    }
+    channel.onclose = cleanup
+    channel.onerror = cleanup
+    channel.onmessage = async (event) => {
+      let message
+      try {
+        message = JSON.parse(String(event.data))
+      } catch {
+        return
+      }
+      if (message?.kind === 'response') {
+        const pending = entry.pending.get(message.requestId)
+        if (pending !== undefined) {
+          entry.pending.delete(message.requestId)
+          pending.resolve(message.envelope)
+        }
+        return
+      }
+      if (message?.kind === 'envelope') {
+        try {
+          const reply = await this.bridge.handleEnvelope(message.envelope, { transport: 'p2p' })
+          if (reply !== undefined && channel.readyState === 'open') {
+            // The caller correlates replies by its envelope.id (requestId key in
+            // `request()` below), NOT by the inner RPC id of the returned envelope.
+            channel.send(JSON.stringify({ kind: 'response', requestId: message.envelope.id, envelope: reply }))
+          }
+        } catch (error) {
+          this.logger.warn?.(`[device-bridge] P2P frame failed: ${error?.message ?? error}`)
+        }
+      }
+    }
+    channel.onopen = () => {
+      this.states.set(peerId, 'p2p')
+      this.store.touchPeer(peerId, { transport: 'p2p' })
+    }
+    if (channel.readyState === 'open') {
+      this.states.set(peerId, 'p2p')
+      this.store.touchPeer(peerId, { transport: 'p2p' })
+    }
+  }
+
+  /** Send one already-sealed envelope over the P2P channel and await its reply. */
+  async request(peerId, envelope, timeoutMs = 30_000) {
+    const entry = this.connections.get(peerId)
+    if (entry === undefined || entry.channel.readyState !== 'open') {
+      throw new Error('P2P channel is not open')
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        entry.pending.delete(envelope.id)
+        reject(new Error('P2P request timed out'))
+      }, timeoutMs)
+      entry.pending.set(envelope.id, {
+        resolve: (reply) => {
+          clearTimeout(timer)
+          resolve(reply)
+        },
+      })
+      entry.channel.send(JSON.stringify({ kind: 'envelope', envelope }))
+    })
+  }
+
+  close(peerId) {
+    const entry = this.connections.get(peerId)
+    // Always reset the state even if `connections` already lost its entry via
+    // channel cleanup — otherwise the state stays stuck at 'p2p' forever.
+    this.connections.delete(peerId)
+    try {
+      entry?.channel.close()
+      void entry?.pc.close()
+    } catch {
+      /* already closed */
+    }
+    this.states.set(peerId, 'off')
+  }
+
+  /** Close any stale connections for a peer, e.g. after removing it. */
+  closeAll() {
+    for (const id of [...this.connections.keys()]) this.close(id)
+  }
+}

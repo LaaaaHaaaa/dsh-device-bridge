@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "title": "Device Bridge",
+    "description": "Turn the DSH on your home and office machines into one workspace: after pairing, the native Workspaces list groups every machine's workspaces and sessions by device, as if they were local. Transport is end-to-end encrypted and prefers WebRTC P2P, falling back to a self-hosted or operator relay; session handoff, memory sync, and workspace pull included."
+  },
+  "nav": "Device settings",
+  "panel": {
+    "title": "Device bridge",
+    "subtitle": "Every machine's workspaces, sessions, memory and files on one desk."
+  }
+}

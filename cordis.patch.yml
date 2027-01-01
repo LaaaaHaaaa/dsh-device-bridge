@@ -1,0 +1,5 @@
+# One host row: the bridge owns its own key material, peer server, relay client,
+# same-origin control API, and the model tools that expose it.
+- insert:
+    - id: dsh-device-bridge
+      name: dsh-device-bridge
