@@ -1775,15 +1775,21 @@ window.__ModuleLoader__.load({
 
       const openSession = (group, workspace, session) => {
         setSelectedKey(`${group.peer}:${session.id}`)
-        if (group.peer === 'local') {
+        const isLocalSession = group.peer === 'local'
+          || (status?.device?.id !== undefined && group.device?.id === status.device.id)
+        if (isLocalSession) {
           bridgeUi.closeRemoteSession()
           pluginCtx?.uiWorkspace?.openSession?.(session.id)
           return
         }
-        const peerInfo = (status?.peers ?? []).find((p) => p.id === group.peer)
+        const peerId = group.peer
+        const peerInfo = (status?.peers ?? []).find((p) => p.id === peerId)
+        const realPeerName = group.device?.name && group.device.name !== 'MacBook.local'
+          ? group.device.name
+          : (peerInfo?.name ?? group.device?.name ?? `设备 ${String(peerId).slice(-6)}`)
         bridgeUi.openRemoteSession({
-          peer: group.peer,
-          peerName: group.device?.name ?? peerInfo?.name ?? '远端电脑',
+          peer: peerId,
+          peerName: realPeerName,
           workspaceId: workspace.id,
           workspaceTitle: workspace.title,
           id: session.id,
@@ -2679,57 +2685,88 @@ window.__ModuleLoader__.load({
       return h(SidebarErrorBoundary, props)
     }
 
-    /** Find the main content panel container in the host layout to portal into. */
-    function findMainPanelContainer() {
-      if (typeof document === 'undefined') return null
-      // data-global-panel is omitted by React when value is undefined (local conversation),
-      // so prefer the layout's mainPanel class which is always present.
-      const byClass = document.querySelector('div[class*="_mainPanel"]')
-        ?? document.querySelector('div[data-global-panel]')
-        ?? document.querySelector('main')
-      if (byClass !== null && byClass.offsetWidth > 200) return byClass
-      // Geometric fallback: find the main content area to the right of the sidebar that fills the window height.
-      const candidates = [...document.querySelectorAll('div')].filter((el) => {
+    /**
+     * Locate the content rectangle BELOW the native conversation tab bar (对话 / 参谋长 / 轨迹 / 数据库)
+     * and to the right of the sidebar. This leaves:
+     *   - the left sidebar menu completely intact and clickable,
+     *   - the native top title bar & window controls intact,
+     *   - the native conversation tabs row intact (clicking another tab closes this view).
+     */
+    function computeContentRegion() {
+      if (typeof document === 'undefined' || typeof window === 'undefined') return null
+      // Prefer an existing conversation view tablist's bottom edge.
+      const tabLists = [...document.querySelectorAll('[role="tablist"]')].filter((el) => {
         const r = el.getBoundingClientRect()
-        if (r.left < 200 || r.width < 300 || r.height < window.innerHeight * 0.8) return false
-        const st = window.getComputedStyle(el)
-        if (st.position === 'fixed') return false
-        return true
-      }).sort((a, b) => (a.getBoundingClientRect().width - b.getBoundingClientRect().width))
-      return candidates[0] ?? document.body
+        const text = el.textContent ?? ''
+        return r.left > 180 && r.top < 220 && r.height > 10 && r.height < 80 && (text.includes('对话') || text.includes('Chat') || text.includes('轨迹'))
+      })
+      let top = 128
+      let left = 272
+      let right = window.innerWidth
+      let bottom = window.innerHeight
+      if (tabLists.length > 0) {
+        const r = tabLists[0].getBoundingClientRect()
+        top = Math.round(r.bottom)
+      } else {
+        // Fallback: find header element at top of main content area
+        const mainEl = document.querySelector('div[class*="_mainPanel"]')
+        if (mainEl) {
+          const mr = mainEl.getBoundingClientRect()
+          left = Math.round(mr.left)
+          right = Math.round(mr.right)
+          const hdr = mainEl.querySelector('header')
+          if (hdr) top = Math.round(hdr.getBoundingClientRect().bottom)
+          else top = Math.round(mr.top) + 96
+        }
+      }
+      // Also measure sidebar right edge dynamically so overlay never covers sidebar regardless of sidebar width.
+      const sidebarEl = document.querySelector('nav, aside, [class*="_sidebarCol"], [class*="_sidebar"]')
+      if (sidebarEl) {
+        const sr = sidebarEl.getBoundingClientRect()
+        if (sr.left < 50 && sr.width > 100 && sr.width < 600) left = Math.round(sr.right)
+      }
+      return { left, top, width: Math.max(200, right - left), height: Math.max(200, bottom - top) }
     }
 
-    /** Host component rendered inside SidebarBridge that portals the native-looking remote session view. */
     function RemoteSessionOverlayHost({ t }) {
       const [active, setActive] = useState(bridgeUi.activeRemoteSession)
-      const [container, setContainer] = useState(() => findMainPanelContainer())
+      const [rect, setRect] = useState(() => computeContentRegion())
 
       useEffect(() => bridgeUi.subscribe((event) => {
-        if (event.type === 'remote-session') setActive(bridgeUi.activeRemoteSession)
+        if (event.type === 'remote-session') {
+          setActive(bridgeUi.activeRemoteSession)
+          if (bridgeUi.activeRemoteSession !== null) setRect(computeContentRegion())
+        }
       }), [])
 
       useEffect(() => {
-        const id = setInterval(() => {
-          const found = findMainPanelContainer()
-          setContainer((prev) => (prev === found ? prev : found))
-        }, 800)
-        return () => clearInterval(id)
+        const update = () => { if (bridgeUi.activeRemoteSession !== null) setRect(computeContentRegion()) }
+        const timer = setInterval(update, 500)
+        window.addEventListener('resize', update)
+        return () => { clearInterval(timer); window.removeEventListener('resize', update) }
       }, [])
 
-      // Close overlay when user clicks New Session / sidebar global nav / conversation tabs outside overlay.
+      // Close overlay if user clicks outside our remote content region on interactive controls:
+      // - native top tabs other than "对话" (参谋长 / 轨迹 / 数据库)
+      // - left sidebar "新会话" / "插件" / other global nav or ANY local session row
+      // - native top-right menus
       useEffect(() => {
         if (active === null || typeof document === 'undefined') return undefined
         const onDocClick = (ev) => {
           const targetEl = ev.target
           if (!targetEl || typeof targetEl.closest !== 'function') return
-          // Keep clicks inside our overlay or inside the fused sidebar session rows.
-          const inOverlay = targetEl.closest('[data-dsb-remote-overlay]')
-          if (inOverlay) return
-          // If clicking a sidebar session row, openSession handler manages switching (remote opens new, local closes).
-          const inSessionRow = targetEl.closest('.dsb-session-wrap')
-          if (inSessionRow) return
-          // Clicking top New Session, native conversation tabs, or other sidebar controls closes overlay.
-          if (targetEl.closest('button, [role="button"], [role="tab"], a')) {
+          if (targetEl.closest('[data-dsb-remote-overlay]')) return
+          // Clicking a sidebar row: let openSession run; local sessions close it, remote sessions open that new session.
+          if (targetEl.closest('.dsb-session-wrap')) return
+          // Clicking native conversation tab "对话"/"Chat" just switches tab without closing; any other tab closes.
+          const tabBtn = targetEl.closest('[role="tab"]')
+          if (tabBtn !== null) {
+            const label = (tabBtn.textContent ?? '').trim()
+            if (!/^(对话|Chat)$/.test(label)) bridgeUi.closeRemoteSession()
+            return
+          }
+          // Clicking any other sidebar / header button (新会话, 插件, 更多, 标题栏按钮) closes remote overlay.
+          if (targetEl.closest('button, [role="button"], a')) {
             bridgeUi.closeRemoteSession()
           }
         }
@@ -2737,38 +2774,46 @@ window.__ModuleLoader__.load({
         return () => document.removeEventListener('click', onDocClick, true)
       }, [active])
 
-      // Close overlay automatically when the user selects a LOCAL session, starts a new local session,
-      // or switches to a global sidebar panel (plugins, etc.).
-      useEffect(() => {
-        if (active === null) return undefined
-        const check = () => {
-          try {
-            const snap = pluginCtx?.get?.('sessions')?.list?.getSnapshot?.()
-            const mainRow = Object.values(snap?.byId ?? {}).find((row) => (row.retainedBy?.mainView ?? 0) > 0)
-            // If the host now retains a different local mainView session (e.g. user clicked a native session or New Session),
-            // and it was not retained just as background before we opened the overlay, close the overlay.
-            if (mainRow !== undefined && bridgeUi.lastKnownLocalMainId !== mainRow.id) {
-              // Track it; only auto-close if the user explicitly navigated after open.
-              if (bridgeUi.overlayOpenedAt !== undefined && mainRow.id !== bridgeUi.overlayBaselineLocalId && performance.now() - bridgeUi.overlayOpenedAt > 600) {
-                bridgeUi.closeRemoteSession()
-              }
-            }
-          } catch { /* ignore */ }
-          try {
-            const panel = pluginCtx?.layout?.getSnapshot?.()?.activePanelId ?? pluginCtx?.layout?.activePanelId
-            if (panel === 'device-bridge') bridgeUi.closeRemoteSession()
-          } catch { /* ignore */ }
-        }
-        const timer = setInterval(check, 600)
-        return () => clearInterval(timer)
-      }, [active])
-
-      if (active === null || container === null || ReactDOM === null) return null
-      return ReactDOM.createPortal(h(RemoteNativeSessionView, { target: active, t }), container)
+      if (active === null || rect === null || ReactDOM === null) return null
+      return ReactDOM.createPortal(h(RemoteNativeSessionView, { target: active, rect, t }), document.body)
     }
 
-    /** Native-style session conversation view for a session living on another paired computer. */
-    function RemoteNativeSessionView({ target, t }) {
+    /** Compact collapsible row matching native "思考" / "运行命令" step rows. */
+    function StepCollapseRow({ kind, text, detail, time }) {
+      const [open, setOpen] = useState(false)
+      const isThink = kind === 'thinking'
+      const icon = isThink ? '⊘' : (kind === 'tool' ? '›_' : '•')
+      const label = isThink
+        ? `思考 · ${String(text).replace(/\s+/g, ' ').slice(0, 76)}${text.length > 76 ? '…' : ''}`
+        : text
+      return h('div', { style: { margin: '2px 0' } },
+        h('button', {
+          type: 'button',
+          onClick: () => setOpen((v) => !v),
+          style: {
+            appearance: 'none', border: 'none', background: 'transparent', padding: '3px 0',
+            display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', maxWidth: '100%',
+            color: 'var(--dsw-alias-label-secondary,#7d8590)', fontSize: 13, textAlign: 'left',
+          },
+        },
+          h('span', { style: { color: 'var(--dsw-alias-label-tertiary,#8b949e)', fontSize: 12, flex: '0 0 auto', fontFamily: 'monospace' } }, icon),
+          h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label),
+          h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary,#8b949e)', marginLeft: 4 } }, open ? '收起' : ''),
+        ),
+        open && detail !== undefined && detail !== null && String(detail) !== '' ? h('pre', {
+          style: {
+            margin: '4px 0 8px 22px', padding: '8px 12px', borderRadius: 8, fontSize: 12, lineHeight: 1.55,
+            background: 'var(--dsw-alias-bg-layer-1,rgba(128,128,128,.08))', color: 'var(--dsw-alias-label-secondary,#9aa4b2)',
+            whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 300, overflowY: 'auto',
+          },
+        }, String(detail).slice(0, 2500)) : (open && isThink ? h('div', {
+          style: { margin: '4px 0 8px 22px', fontSize: 12.5, lineHeight: 1.65, color: 'var(--dsw-alias-label-secondary,#9aa4b2)', whiteSpace: 'pre-wrap' },
+        }, text) : null),
+      )
+    }
+
+    /** Native-looking conversation view rendered ONLY inside the conversation body area (sidebar & top chrome untouched). */
+    function RemoteNativeSessionView({ target, rect, t }) {
       const [session, setSession] = useState(null)
       const [loading, setLoading] = useState(true)
       const [error, setError] = useState('')
@@ -2781,7 +2826,7 @@ window.__ModuleLoader__.load({
       const load = useCallback(async (initial = false) => {
         if (initial) setLoading(true)
         try {
-          const data = await api(`session?peer=${encodeURIComponent(target.peer)}&id=${encodeURIComponent(target.id)}&max=120`)
+          const data = await api(`session?peer=${encodeURIComponent(target.peer)}&id=${encodeURIComponent(target.id)}&max=100`, undefined, 35_000)
           setSession(data)
           setError('')
         } catch (failure) {
@@ -2793,22 +2838,17 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         setDraft('')
+        setSession(null)
         stickBottomRef.current = true
-        bridgeUi.overlayOpenedAt = performance.now()
-        try {
-          const snap = pluginCtx?.get?.('sessions')?.list?.getSnapshot?.()
-          const row = Object.values(snap?.byId ?? {}).find((r) => (r.retainedBy?.mainView ?? 0) > 0)
-          bridgeUi.overlayBaselineLocalId = row?.id ?? ''
-        } catch { bridgeUi.overlayBaselineLocalId = '' }
         void load(true)
-        const timer = setInterval(() => void load(false), 3500)
+        const timer = setInterval(() => void load(false), 4500)
         return () => clearInterval(timer)
       }, [load])
 
       useEffect(() => {
         const el = scrollRef.current
         if (el !== null && stickBottomRef.current) el.scrollTop = el.scrollHeight
-      }, [session?.messages?.length, session?.state?.running])
+      }, [session?.items?.length, session?.messages?.length])
 
       const send = async () => {
         const text = draft.trim()
@@ -2818,7 +2858,7 @@ window.__ModuleLoader__.load({
         try {
           await api('session/prompt', { peer: target.peer, sessionId: target.id, text, mode: 'queue' }, 90_000)
           setDraft('')
-          setTimeout(() => void load(false), 700)
+          setTimeout(() => void load(false), 1000)
         } catch (failure) {
           setError(String(failure?.message ?? failure))
         } finally {
@@ -2826,46 +2866,58 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const messages = session?.messages ?? []
+      // Prefer rich items (thinking / tools / clean user text). Fall back to legacy messages if peer not yet updated.
+      const stripTagsClient = (txt) => String(txt ?? '')
+        .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+        .replace(/<engram_[a-z_]*>[\s\S]*?<\/engram_[a-z_]*>/gi, '')
+        .replace(/<available_skills>[\s\S]*?<\/available_skills>/gi, '')
+        .replace(/<\/?current_user_request>/gi, '')
+        .trim()
+      const rawItems = (Array.isArray(session?.items) && session.items.length > 0
+        ? session.items
+        : (session?.messages ?? []).map((m) => ({ id: m.id, kind: m.role === 'user' ? 'user' : 'assistant', text: m.text, time: m.time })))
+        .map((item) => ({ ...item, text: stripTagsClient(item.text) }))
+        .filter((item) => item.kind !== 'user' || item.text !== '')
       const running = session?.state?.running === true
 
       return h('div', {
         'data-dsb-remote-overlay': 'true',
         style: {
-          position: 'absolute', inset: 0, zIndex: 30,
+          position: 'fixed',
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+          zIndex: 60,
           display: 'flex', flexDirection: 'column',
           background: 'var(--dsw-alias-bg-base,#fff)',
           color: 'var(--dsw-alias-label-primary,#1f2328)',
           fontFamily: 'inherit',
+          boxSizing: 'border-box',
         },
         onClick: (e) => e.stopPropagation(),
       },
-        // Top native-style header bar
+        // Thin context strip at the very top of the content region indicating this is a remote session on peerName.
         h('div', {
           style: {
-            flex: '0 0 auto', minHeight: 48, display: 'flex', alignItems: 'center', gap: 10, padding: '0 20px',
-            borderBottom: '1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.14))',
+            flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: 8, padding: '5px 18px', fontSize: 11.5,
+            borderBottom: '1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.1))',
+            color: 'var(--dsw-alias-label-secondary,#8b949e)', background: 'var(--dsw-alias-bg-layer-1,rgba(128,128,128,.03))',
           },
         },
-          h('span', { style: { fontSize: 14, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-            session?.title && session.title !== '未命名会话' ? session.title : target.title),
-          h('span', {
-            style: { fontSize: 11, padding: '2px 7px', borderRadius: 5, background: 'var(--dsw-alias-bg-layer-2,rgba(128,128,128,.12))', color: 'var(--dsw-alias-label-secondary,#5b6573)', flex: '0 0 auto' },
-          }, `${target.peerName} · 远端`),
-          running ? h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-state-business-primary,#2f6fed)', flex: '0 0 auto' } }, t('statusRunning')) : null,
+          h('span', null, '正在查看远端电脑上的会话：'),
+          h('strong', { style: { color: 'var(--dsw-alias-label-primary,#1f2328)', fontWeight: 600 } }, target.peerName),
+          session?.cwd ? h('span', { style: { opacity: 0.75, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 360 } }, `· ${session.cwd}`) : null,
+          running ? h('span', { style: { color: 'var(--dsw-alias-state-business-primary,#2f6fed)' } }, '· 运行中') : null,
           h('span', { style: { flex: 1 } }),
           h('button', {
-            type: 'button',
-            onClick: () => void load(true),
-            title: t('refresh'),
-            style: { appearance: 'none', border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#5b6573)', cursor: 'pointer', fontSize: 12, padding: '5px 8px', borderRadius: 6 },
+            type: 'button', onClick: () => void load(true),
+            style: { appearance: 'none', border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 11.5 },
           }, t('refresh')),
           h('button', {
-            type: 'button',
-            onClick: () => bridgeUi.closeRemoteSession(),
-            title: t('closeRemoteView'),
-            style: { appearance: 'none', border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#5b6573)', cursor: 'pointer', fontSize: 12, padding: '5px 10px', borderRadius: 6, marginLeft: 4 },
-          }, t('closeRemoteView')),
+            type: 'button', onClick: () => bridgeUi.closeRemoteSession(),
+            style: { appearance: 'none', border: '1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25))', background: 'transparent', color: 'var(--dsw-alias-label-primary,#1f2328)', cursor: 'pointer', fontSize: 11.5, borderRadius: 5, padding: '1px 8px', marginLeft: 4 },
+          }, '返回本机会话'),
         ),
 
         // Conversation scroll area
@@ -2873,47 +2925,49 @@ window.__ModuleLoader__.load({
           ref: scrollRef,
           onScroll: (e) => {
             const el = e.currentTarget
-            stickBottomRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 120
+            stickBottomRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 140
           },
-          style: { flex: '1 1 auto', overflowY: 'auto', padding: '24px 24px 32px' },
+          style: { flex: '1 1 auto', overflowY: 'auto', padding: '20px 28px 24px' },
         },
-          h('div', { style: { maxWidth: 780, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 } },
-            session?.cwd ? h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-tertiary,#888)', display: 'flex', alignItems: 'center', gap: 6 } }, `${t('workspacePathLabel')}: ${session.cwd}`) : null,
-            loading && messages.length === 0
-              ? h('div', { style: { textAlign: 'center', padding: '60px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } }, t('loading'))
+          h('div', { style: { maxWidth: 860, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 6 } },
+            loading && rawItems.length === 0
+              ? h('div', { style: { textAlign: 'center', padding: '60px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } }, '正在连接远端会话…')
               : null,
-            !loading && messages.length === 0
+            !loading && rawItems.length === 0 && error === ''
               ? h('div', { style: { textAlign: 'center', padding: '60px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } }, t('sessionEmpty'))
               : null,
-            messages.map((m, idx) => m.role === 'user'
-              ? h('div', { key: `${m.id ?? idx}:u`, style: { display: 'flex', justifyContent: 'flex-end' } },
+            rawItems.map((m, idx) => {
+              const k = String(m.id ?? idx)
+              if (m.kind === 'thinking') return h(StepCollapseRow, { key: k, kind: 'thinking', text: m.text })
+              if (m.kind === 'tool') return h(StepCollapseRow, { key: k, kind: 'tool', text: m.text, detail: `${m.args ?? ''}\n${m.result ?? ''}` })
+              if (m.kind === 'user') {
+                return h('div', { key: k, style: { display: 'flex', justifyContent: 'flex-end', margin: '14px 0 8px' } },
                   h('div', {
                     style: {
-                      maxWidth: '82%', padding: '11px 15px', borderRadius: '16px 16px 4px 16px',
+                      maxWidth: '80%', padding: '10px 14px', borderRadius: '14px 14px 4px 14px',
                       background: 'var(--dsw-alias-bg-layer-2,var(--dsw-alias-interactive-bg-hover,#f0f2f5))',
                       fontSize: 14, lineHeight: 1.65, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
                     },
-                  }, m.text),
+                  }, m.images > 0 ? `[${m.images} 张图片]\n` : '', m.text),
                 )
-              : h('div', { key: `${m.id ?? idx}:a`, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-                  h('div', { style: { fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary,#8b949e)' } }, 'DSH'),
-                  h('div', { style: { fontSize: 14, lineHeight: 1.75, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, m.text),
-                )),
-            running ? h('div', { style: { fontSize: 12.5, color: 'var(--dsw-alias-label-secondary,#8b949e)' } }, t('remoteThinking')) : null,
-            error !== '' ? h('div', { style: { fontSize: 12, color: T.err, padding: '8px 10px', borderRadius: 8, background: 'rgba(207,34,46,.08)' } }, error) : null,
+              }
+              return h('div', { key: k, style: { margin: '4px 0 12px', fontSize: 14, lineHeight: 1.75, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, m.text)
+            }),
+            running ? h('div', { style: { fontSize: 12.5, color: 'var(--dsw-alias-label-secondary,#2f6fed)', marginTop: 6 } }, '深度求索中…') : null,
+            error !== '' ? h('div', { style: { fontSize: 12, color: T.err, marginTop: 8 } }, `连接远端会话失败：${error}`) : null,
           ),
         ),
 
-        // Composer area — native look
-        h('div', { style: { flex: '0 0 auto', padding: '0 24px 20px' } },
-          h('div', { style: { maxWidth: 780, margin: '0 auto' } },
+        // Native-looking composer
+        h('div', { style: { flex: '0 0 auto', padding: '0 28px 16px' } },
+          h('div', { style: { maxWidth: 860, margin: '0 auto' } },
             h('div', {
               style: {
                 border: '1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,#d8dee6))',
-                borderRadius: 20,
+                borderRadius: 18,
                 background: 'var(--dsw-alias-bg-layer-1,#fff)',
-                boxShadow: '0 4px 18px rgba(0,0,0,.05)',
-                padding: '12px 14px 10px 18px',
+                padding: '10px 12px 8px 16px',
+                boxShadow: '0 2px 12px rgba(0,0,0,.04)',
               },
             },
               h('textarea', {
@@ -2925,25 +2979,25 @@ window.__ModuleLoader__.load({
                     void send()
                   }
                 },
-                placeholder: t('remoteComposerPlaceholder', { name: target.peerName }),
-                rows: 3,
+                placeholder: `发消息给「${target.peerName}」上的这个会话…`,
+                rows: 2,
                 style: {
                   width: '100%', border: 'none', outline: 'none', resize: 'none', background: 'transparent',
-                  color: 'inherit', font: 'inherit', fontSize: 14, lineHeight: 1.6, minHeight: 64, boxSizing: 'border-box',
+                  color: 'inherit', font: 'inherit', fontSize: 13.5, lineHeight: 1.6, minHeight: 44, boxSizing: 'border-box',
                 },
               }),
-              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 8 } },
-                h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary,#999)' } }, `${t('remoteSentTo')}: ${target.peerName}`),
+              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 } },
+                h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary,#999)' } }, `${target.peerName} · Enter 发送`),
                 h('button', {
                   type: 'button',
                   disabled: sending || draft.trim() === '',
                   onClick: () => void send(),
                   style: {
-                    appearance: 'none', border: 'none', borderRadius: 999, width: 32, height: 32,
+                    appearance: 'none', border: 'none', borderRadius: 999, width: 30, height: 30,
                     display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
                     background: (sending || draft.trim() === '') ? 'var(--dsw-alias-bg-layer-3,#e5e9f0)' : 'var(--dsw-alias-state-business-primary,#2f6fed)',
                     color: (sending || draft.trim() === '') ? 'var(--dsw-alias-label-tertiary,#999)' : '#fff',
-                    cursor: (sending || draft.trim() === '') ? 'default' : 'pointer', fontSize: 16, fontWeight: 700,
+                    cursor: (sending || draft.trim() === '') ? 'default' : 'pointer', fontSize: 15, fontWeight: 700,
                   },
                 }, '↑'),
               ),

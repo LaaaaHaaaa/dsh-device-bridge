@@ -69,6 +69,83 @@ function workspaceMainDirectory(registry, workspace) {
   return ''
 }
 
+function stripInjectedContext(raw) {
+  let text = String(raw ?? '')
+  // Prefer content inside <current_user_request> if the message is wrapped by harness scaffolding.
+  const cur = text.match(/<current_user_request>([\s\S]*?)<\/current_user_request>/i)
+  if (cur !== null) text = cur[1]
+  // Strip system reminders, engram blocks, skill catalogs, context tags.
+  text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+  text = text.replace(/<engram_[a-z_]*>[\s\S]*?<\/engram_[a-z_]*>/gi, '')
+  text = text.replace(/<available_skills>[\s\S]*?<\/available_skills>/gi, '')
+  text = text.replace(/<current_user_request>[\s\S]*?<\/current_user_request>/gi, '')
+  text = text.replace(/<system>[\s\S]*?<\/system>/gi, '')
+  return text.trim()
+}
+
+function briefToolLabel(name, argsRaw) {
+  let args = {}
+  try { args = typeof argsRaw === 'string' ? JSON.parse(argsRaw) : (argsRaw ?? {}) } catch { args = { raw: String(argsRaw ?? '') } }
+  const p = (v, n = 56) => {
+    const s = String(v ?? '').replace(/\s+/g, ' ').trim()
+    return s.length > n ? `${s.slice(0, n)}…` : s
+  }
+  const labelMap = {
+    bash: '运行命令', run_code: '运行命令', cua_run_code: '操作电脑', read: '读取文件', write: '写入文件', edit: '编辑文件', apply_patch: '修改补丁',
+    glob: '查找文件', grep: '搜索代码', skill: '加载技能', todo_write: '更新任务清单', present: '交付文件', read_image: '读取图片',
+    image_search: '搜索图片', generate_image: '生成图片', web_search: '搜索网页', web_fetch: '读取网页', research: '网页调研',
+    subagent: '派生子代理', send_message: '发送消息', ask_user_question: '询问用户', cron: '定时任务',
+  }
+  const base = labelMap[name] ?? `工具 ${name}`
+  const detail = args.command ?? args.path ?? args.file_path ?? args.pattern ?? args.query ?? args.name ?? args.description ?? args.url ?? args.workspace
+  return detail !== undefined ? `${base} · ${p(detail, 68)}` : base
+}
+
+function extractRichSessionItems(events, limit = 160) {
+  const items = []
+  const toolByCall = new Map()
+  for (const ev of events ?? []) {
+    const t = ev?.type
+    const d = ev?.data ?? {}
+    if (t === 'user/message') {
+      const msg = d.message ?? d
+      const role = msg.role ?? d.role
+      const srcKind = msg.source?.kind ?? d.source?.kind
+      if (role !== 'user') continue
+      // Skip harness-only injected context user messages (system reminders etc.) unless source is genuine human user.
+      const rawText = Array.isArray(msg.content)
+        ? msg.content.filter((c) => c?.type === 'text').map((c) => c.text ?? '').join('\n')
+        : String(msg.content ?? '')
+      const cleaned = stripInjectedContext(rawText)
+      const images = Array.isArray(msg.content) ? msg.content.filter((c) => c?.type === 'image').length : 0
+      if (cleaned === '' && images === 0) continue
+      if (srcKind !== undefined && srcKind !== 'user' && cleaned === '') continue
+      items.push({ id: ev.seq, kind: 'user', role: 'user', text: cleaned, images, time: ev.time })
+    } else if (t === 'assistant/message') {
+      const msg = d.message ?? d
+      const content = Array.isArray(msg.content) ? msg.content : []
+      const thinking = content.filter((c) => c?.type === 'reasoning' || c?.type === 'thinking').map((c) => c.text ?? '').join('\n').trim()
+      const text = content.filter((c) => c?.type === 'text').map((c) => c.text ?? '').join('\n').trim()
+      if (thinking !== '') items.push({ id: `${ev.seq}:think`, kind: 'thinking', text: thinking, time: ev.time })
+      if (text !== '') items.push({ id: `${ev.seq}:text`, kind: 'assistant', role: 'assistant', text, time: ev.time })
+    } else if (t === 'tool/call') {
+      const name = String(d.name ?? 'tool')
+      const label = briefToolLabel(name, d.arguments)
+      const item = { id: `tool:${ev.seq}`, kind: 'tool', toolName: name, text: label, args: typeof d.arguments === 'string' ? d.arguments : JSON.stringify(d.arguments ?? {}), result: '', time: ev.time }
+      items.push(item)
+      toolByCall.set(String(d.callId ?? ''), item)
+    } else if (t === 'tool/result') {
+      const callId = String(d.toolCallId ?? d.message?.toolCallId ?? d.message?.source?.callId ?? '')
+      const msg = d.message ?? d
+      const rawOut = Array.isArray(msg.content) ? msg.content.map((c) => c?.text ?? '').join('\n') : String(msg.content ?? '')
+      const item = toolByCall.get(callId)
+      if (item !== undefined) item.result = rawOut.slice(0, 2400)
+    }
+  }
+  // Attach role='assistant' only to assistant items for callers that only read role.
+  return items.slice(-Math.max(10, Math.min(400, limit)))
+}
+
 function textOfMessage(message) {
   const content = message?.content ?? message?.message?.content ?? []
   if (typeof content === 'string') return content
@@ -1413,16 +1490,25 @@ export class DeviceBridge {
     const messages = []
     for (const event of snapshot.events) {
       if (event.type !== 'user/message' && event.type !== 'assistant/message') continue
+      if (event.type === 'user/message') {
+        const msg = event.data?.message ?? event.data ?? {}
+        const rawText = Array.isArray(msg.content) ? msg.content.filter((c) => c?.type === 'text').map((c) => c.text ?? '').join('\n') : String(msg.content ?? '')
+        const clean = stripInjectedContext(rawText)
+        if (clean === '') continue
+        messages.push({ id: event.seq, role: 'user', text: clean, time: event.time })
+        continue
+      }
       const text = textOfMessage(event.data)
       if (text.trim() === '') continue
       messages.push({
         id: event.seq,
-        role: event.type === 'user/message' ? 'user' : 'assistant',
+        role: 'assistant',
         text,
         time: event.time,
       })
     }
     const sliced = messages.slice(-Math.max(1, Math.min(400, Number(maxMessages) || 80)))
+    const richItems = extractRichSessionItems(snapshot.events, Math.max(40, Number(maxMessages) * 3 || 240))
     let state = null
     try {
       state = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(8000))
@@ -1434,6 +1520,7 @@ export class DeviceBridge {
       title: (await this.ctx.sessionQuery.readTitle(sessionId))?.title ?? '未命名会话',
       cwd: snapshot.session.cwd ?? '',
       messages: sliced,
+      items: richItems,
       truncated: messages.length > sliced.length,
       state,
     }

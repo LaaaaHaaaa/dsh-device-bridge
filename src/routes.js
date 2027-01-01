@@ -265,7 +265,7 @@ export function registerRoutes(ctx, bridge, logger = console) {
           const events = await bridge.sessionEvents(id, Number(url.searchParams.get('max') ?? '80'))
           return { peer: 'local', ...events }
         }
-        return { peer, ...(await bridge.call(peer, 'sessions.events', { sessionId: id, maxMessages: 80 }, 30_000)) }
+        return { peer, ...(await bridge.call(peer, 'sessions.events', { sessionId: id, maxMessages: Number(url.searchParams.get('max') ?? 120) }, 30_000)) }
       }
 
       if (req.method === 'POST' && path === 'session/prompt') {
