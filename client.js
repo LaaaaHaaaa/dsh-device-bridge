@@ -3006,24 +3006,6 @@ window.__ModuleLoader__.load({
         return () => { clearInterval(timer); window.removeEventListener('resize', update) }
       }, [])
 
-      // TEMP dev preview: #dsb-preview-remote renders the remote view against a local session.
-      useEffect(() => {
-        if (typeof location === 'undefined' || location.hash !== '#dsb-preview-remote') return
-        if (bridgeUi.activeRemoteSession !== null) return
-        void (async () => {
-          try {
-            const data = await api('workspaces?peer=local')
-            const ws = (data.workspaces ?? []).find((w) => (w.sessions ?? []).length > 0)
-            const s = ws?.sessions?.[0]
-            if (ws === undefined || s === undefined) return
-            bridgeUi.openRemoteSession({
-              peer: 'local', peerName: '本机预览', workspaceId: ws.id, workspaceTitle: ws.title,
-              id: s.id, title: s.title || '预览会话',
-            })
-          } catch { /* preview only */ }
-        })()
-      }, [])
-
       // Close overlay if user clicks outside our remote content region on interactive controls:
       // - native top tabs other than "对话" (参谋长 / 轨迹 / 数据库)
       // - left sidebar "新会话" / "插件" / other global nav or ANY local session row
