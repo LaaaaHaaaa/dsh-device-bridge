@@ -3078,7 +3078,27 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Native-looking reasoning row (same DisclosureRow primitive the real chat uses). */
+    // ---------------------------------------------------------------------
+    // Remote session view (native-parity surface)
+    // ---------------------------------------------------------------------
+
+    /** Labels for the shared MarkdownText renderer (same shape the native chat passes). */
+    const REMOTE_MD_LABELS = {
+      code: {
+        copyLabel: '复制',
+        copiedLabel: '已复制',
+        toolbarLabels: { codeLabel: '代码', wrapLabel: '自动换行', unwrapLabel: '取消换行' },
+      },
+      footnotes: '脚注',
+    }
+
+    /** TextShimmer without the host's shimmer token → plain fallback. */
+    function RemoteShimmer({ text }) {
+      const Shimmer = uiPrimitives?.TextShimmer
+      return Shimmer === undefined ? h('span', null, text) : h(Shimmer, { active: true }, text)
+    }
+
+    /** Native-looking reasoning row (DisclosureRow + compact MarkdownText, like the real chat). */
     function RemoteThinkingRow({ text, running }) {
       const [open, setOpen] = useState(false)
       const oneLine = String(text ?? '').replace(/\s+/g, ' ').trim()
@@ -3087,29 +3107,35 @@ window.__ModuleLoader__.load({
       if (Disclosure === undefined) {
         return h('div', { style: { fontSize: 13, color: 'var(--dsw-alias-label-tertiary)', padding: '2px 0' } }, `思考 · ${summary}`)
       }
-      return h(Disclosure, {
-        icon: uiPrimitives.IconThinkOutlineRegular === undefined ? null : h(uiPrimitives.IconThinkOutlineRegular, { size: 14 }),
-        title: '思考',
-        running: running === true,
-        open,
-        expandable: true,
-        expandOnRowClick: true,
-        onToggle: () => setOpen((v) => !v),
-        collapsedContent: h('span', {
+      const body = open
+        ? (uiPrimitives.MarkdownText !== undefined
+            ? h(uiPrimitives.MarkdownText, { text: String(text ?? ''), streaming: running === true, labels: REMOTE_MD_LABELS, variant: 'compact' })
+            : h('div', { style: { whiteSpace: 'pre-wrap' } }, text))
+        : null
+      return h('div', { style: { display: 'flex', flexDirection: 'column' } },
+        h(Disclosure, {
+          icon: uiPrimitives.IconThinkOutlineRegular === undefined ? null : h(uiPrimitives.IconThinkOutlineRegular, { size: 14 }),
+          title: '思考',
+          running: running === true,
+          open,
+          expandable: true,
+          expandOnRowClick: true,
+          onToggle: () => setOpen((v) => !v),
+          collapsedContent: h('span', {
+            style: {
+              marginLeft: 8, fontSize: 13, color: 'var(--dsw-alias-label-tertiary)',
+              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            },
+          }, summary),
+        }, open ? h('div', {
           style: {
-            marginLeft: 8, fontSize: 13, color: 'var(--dsw-alias-label-tertiary)',
-            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            padding: '4px 0 4px 22px', minWidth: 0,
+            color: 'var(--dsw-alias-label-secondary)', fontSize: 12.5, lineHeight: 1.7,
           },
-        }, summary),
-      }, open ? h('div', {
-        style: {
-          margin: '2px 0 8px 24px', fontSize: 12.5, lineHeight: 1.7,
-          whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: 'var(--dsw-alias-label-secondary)',
-        },
-      }, text) : null)
+        }, body) : null))
     }
 
-    /** Native-looking tool row (title + expandable input/output). */
+    /** Native-looking tool row: single-line DisclosureRow with an expandable input/output block. */
     function RemoteToolRow({ text, detail, running }) {
       const [open, setOpen] = useState(false)
       const Disclosure = uiPrimitives?.DisclosureRow
@@ -3126,76 +3152,164 @@ window.__ModuleLoader__.load({
         onToggle: () => setOpen((v) => !v),
       }, open ? h('pre', {
         style: {
-          margin: '4px 0 8px 24px', padding: '8px 12px', borderRadius: 8, fontSize: 12, lineHeight: 1.55,
+          margin: '4px 0 8px 22px', padding: '8px 12px', borderRadius: 8, fontSize: 12, lineHeight: 1.55,
           background: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,.08))',
           color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-          maxHeight: 320, overflowY: 'auto', fontFamily: 'var(--dsw-font-mono, ui-monospace, monospace)',
+          maxHeight: 320, overflowY: 'auto', fontFamily: 'var(--dsw-font-family-code, ui-monospace, monospace)',
         },
       }, String(detail ?? '').slice(0, 4000)) : null)
     }
 
-    /** Right-hand panel for the remote session, mirroring the native session panel sections. */
+    /** Format elapsed ms like the native Turn process label: 1分0秒 / 2分 / 1小时2分3秒. */
+    function formatRemoteDuration(ms) {
+      const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000))
+      const hours = Math.floor(total / 3600)
+      const minutes = Math.floor(total / 60) % 60
+      const seconds = total % 60
+      let out = ''
+      if (hours > 0) out += `${hours}小时`
+      if (total >= 60) out += `${minutes}分`
+      out += `${seconds}秒`
+      return out
+    }
+
+    /** Native-style folded process header: 「已完成，用时 1分0秒 ⌄」 with a hairline rule below. */
+    function RemoteTurnProcessBar({ label, open, onToggle, expandable }) {
+      return h('button', {
+        type: 'button',
+        disabled: expandable !== true,
+        'aria-expanded': expandable === true ? open : undefined,
+        onClick: () => { if (expandable === true) onToggle() },
+        style: {
+          boxSizing: 'border-box', display: 'flex', alignItems: 'center', width: '100%', minWidth: 0,
+          height: 33, padding: '0 0 8px', border: 'none', borderBottom: '0.5px solid var(--dsw-alias-border-l2)',
+          background: 'none', color: 'var(--dsw-alias-label-tertiary)', font: 'inherit',
+          fontSize: 'var(--dsh-content-font-size, 14px)', cursor: expandable === true ? 'pointer' : 'default',
+          textAlign: 'left', flex: '0 0 auto',
+        },
+      },
+        h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', lineHeight: '24px' } }, label),
+        expandable === true
+          ? h('svg', {
+            width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true',
+            style: { flex: 'none', marginLeft: 4, transition: 'transform 100ms ease', transform: open ? 'rotate(180deg)' : 'none' },
+          }, h('path', { d: 'M4 6l4 4 4-4', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round' }))
+          : null)
+    }
+
+    /** Native-style user bubble (uses the host UserMessageBubble surface when available). */
+    function RemoteUserMessage({ text, images }) {
+      const content = images > 0 ? `[${images} 张图片]\n${text}` : text
+      const Bubble = uiPrimitives?.UserMessageBubble
+      if (Bubble !== undefined) return h(Bubble, null, content)
+      return h('div', {
+        style: {
+          maxWidth: '100%', background: 'var(--dsw-specific-bubble)', borderRadius: 'var(--dsw-radius-xl)',
+          padding: '10px 16px', fontSize: 'var(--dsh-content-font-size, 14px)',
+          lineHeight: 'calc(22px + var(--dsh-content-font-delta, 0px))',
+          color: 'var(--dsw-alias-label-primary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+        },
+      }, content)
+    }
+
+    /** Assistant markdown rendered with the host's own MarkdownText renderer. */
+    function RemoteAssistantText({ text, streaming }) {
+      const Markdown = uiPrimitives?.MarkdownText
+      if (Markdown !== undefined) {
+        return h('div', {
+          style: {
+            fontSize: 'var(--dsh-content-font-size, 14px)',
+            lineHeight: 'calc(24px + var(--dsh-content-font-delta, 0px))',
+            color: 'var(--dsw-alias-label-primary)',
+          },
+        }, h(Markdown, { text: String(text ?? ''), streaming: streaming === true, labels: REMOTE_MD_LABELS }))
+      }
+      return h('div', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 'var(--dsh-content-font-size, 14px)', lineHeight: 1.7 } }, text)
+    }
+
+    /** Right-hand floating session panel card, mirroring the native 「环境」 section (narrow card at top-right). */
     function RemoteSessionPanel({ session, target, running }) {
       const cwd = String(session?.cwd ?? '')
+      const parts = cwd.split(/[\\/]+/).filter(Boolean)
+      const folderName = parts.length > 0 ? parts[parts.length - 1] : cwd
+      const parentPath = parts.length > 1 ? cwd.slice(0, Math.max(0, cwd.length - folderName.length)).replace(/[\\/]+$/, '') : ''
       const queue = Array.isArray(session?.state?.queue) ? session.state.queue : []
+      const [copied, setCopied] = useState(false)
       const copyCwd = () => {
-        try { void navigator.clipboard?.writeText(cwd) } catch { /* clipboard unavailable */ }
+        try {
+          void navigator.clipboard?.writeText(cwd)
+          setCopied(true)
+          setTimeout(() => setCopied(false), 1500)
+        } catch { /* clipboard unavailable */ }
       }
-      const heading = (label) => h('div', {
-        style: {
-          fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)',
-          margin: '16px 0 6px', letterSpacing: 0.2,
-        },
-      }, label)
-      const row = (key, lead, content, trailing) => h('div', {
-        key,
-        'data-session-panel-row': '',
-        style: { display: 'flex', alignItems: 'center', gap: 8, minHeight: 28, fontSize: 13, color: 'var(--dsw-alias-label-primary)' },
-      },
-        lead === null || lead === undefined ? null : h('span', { style: { flex: '0 0 auto', display: 'inline-flex', alignItems: 'center' } }, lead),
-        h('div', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, content),
-        trailing === undefined ? null : trailing)
+      const titleStyle = { color: 'var(--dsw-alias-label-secondary)', font: 'var(--dsw-font-xxs-12)', fontWeight: 500 }
+      const FolderIcon = uiPrimitives?.IconFolderCloseRegular
+      const CopyIcon = uiPrimitives?.IconCopyOutlineRegular
       return h('aside', {
         'data-dsb-remote-panel': 'true',
         style: {
-          flex: '0 0 auto', width: 300, boxSizing: 'border-box', overflowY: 'auto', overflowX: 'hidden',
-          padding: '0 14px 16px 18px',
+          position: 'absolute', top: 12, right: 8, width: 300, maxHeight: 'calc(100% - 24px)',
+          boxSizing: 'border-box', overflowY: 'auto', overflowX: 'hidden', padding: '6px 8px',
+          borderRadius: 'var(--dsw-radius-lg, 16px)',
+          color: 'var(--dsw-alias-label-primary)',
+          background: 'var(--dsw-alias-bg-layer-1, #fff)',
+          boxShadow: 'var(--dsw-elevation-panel, 0 8px 28px rgba(0,0,0,.12))',
+          zIndex: 2,
         },
       },
-        heading('环境'),
-        h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 13 } },
-          h('span', { style: { color: 'var(--dsw-alias-label-tertiary)', lineHeight: '20px', flex: '0 0 auto' } }, '•'),
-          h('div', { style: { flex: 1, minWidth: 0 } },
-            h('div', { title: cwd, style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', lineHeight: '20px' } }, cwd || '—'),
-            h('div', { style: { fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', marginTop: 2 } }, `远端目录 · ${target.peerName}`),
+        // 「环境」 section? The remote session's workspace is named in target.workspaceTitle; show it as one row.
+        h('section', { style: { position: 'relative', padding: '4px 0 6px' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, minHeight: 24, padding: '0 6px' } },
+            h('h2', { style: { display: 'flex', alignItems: 'center', minWidth: 0, margin: 0 } },
+              h('span', { style: titleStyle }, '环境'),
+            ),
           ),
-          h('button', {
-            type: 'button', onClick: copyCwd,
-            style: {
-              appearance: 'none', border: '0.5px solid var(--dsw-alias-border-l3)', background: 'transparent',
-              color: 'var(--dsw-alias-label-secondary)', fontSize: 11.5, borderRadius: 6,
-              padding: '1px 8px', cursor: 'pointer', flex: '0 0 auto',
+          h('div', { 'data-session-panel-row': '', 'data-session-panel-project': '', style: { position: 'relative', display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, minHeight: 28, padding: '0 6px', borderRadius: 'var(--dsw-radius-sm, 8px)', color: 'var(--dsw-alias-label-primary)', font: 'var(--dsw-font-xs-13, 13px/20px inherit)' } },
+            h('span', { 'data-row-part': 'body', style: { display: 'flex', flex: '1 1 auto', alignItems: 'center', gap: 8, minWidth: 0, height: 28 } },
+              h('span', { 'data-row-part': 'icon', 'aria-hidden': 'true', style: { display: 'inline-flex', flex: 'none', alignItems: 'center', justifyContent: 'center', width: 16, height: 16, color: 'var(--dsw-alias-label-primary)' } },
+                FolderIcon === undefined ? h('span', null, '📁') : h(FolderIcon, { size: 16 })),
+              h('span', { 'data-row-part': 'content', title: cwd, style: { display: 'flex', flex: '1 1 auto', minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap', alignItems: 'baseline' } },
+                h('span', { style: { flex: '0 1 auto', minWidth: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' } }, folderName || '—'),
+                parentPath !== ''
+                  ? h('span', { style: { flex: '1 1 0', minWidth: '5em', overflow: 'hidden', textOverflow: 'ellipsis', color: 'var(--dsw-alias-label-tertiary)' } }, ` · ${parentPath}`)
+                  : null,
+              ),
+            ),
+            h('button', {
+              type: 'button', onClick: copyCwd, title: '复制目录',
+              style: {
+                appearance: 'none', border: 'none', background: 'transparent', cursor: 'pointer',
+                display: 'inline-flex', alignItems: 'center', gap: 4, flex: 'none',
+                color: 'var(--dsw-alias-label-secondary)', fontSize: 12, padding: '2px 4px', borderRadius: 6,
+              },
             },
-          }, '复制'),
+              CopyIcon === undefined ? null : h(CopyIcon, { size: 14 }),
+              h('span', null, copied ? '已复制' : '复制')),
+          ),
+          running || queue.length > 0
+            ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '4px 6px', minHeight: 24, fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' } },
+              h('span', { style: { width: 6, height: 6, borderRadius: 999, background: running ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)' } }),
+              h('span', null, running ? '运行中' : '空闲'),
+              queue.length > 0 ? h('span', null, `· ${queue.length} 条排队`) : null)
+            : null,
         ),
-        heading('会话状态'),
-        row('running',
-          h('span', {
-            style: {
-              width: 8, height: 8, borderRadius: 999,
-              background: running ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)',
-            },
-          }), running ? '运行中' : '空闲'),
-        queue.length > 0
-          ? row('queue', h('span', { style: { width: 8, height: 8 } }), `${queue.length} 条排队消息`)
-          : null,
-        heading('远端电脑'),
-        row('peer', null, target.peerName,
-          h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', flex: '0 0 auto' } }, '对端')),
+        // Remote device row: a compact non-section footer inside the same floating card.
+        h('section', { style: { position: 'relative', padding: '4px 0 6px', marginTop: 2, borderTop: '0.5px solid var(--dsw-alias-border-l2)' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, minHeight: 24, padding: '0 6px' } },
+            h('h2', { style: { display: 'flex', alignItems: 'center', minWidth: 0, margin: 0 } },
+              h('span', { style: titleStyle }, '远端电脑'),
+            ),
+          ),
+          h('div', { 'data-session-panel-row': '', style: { position: 'relative', display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, minHeight: 28, padding: '0 6px', borderRadius: 'var(--dsw-radius-sm, 8px)', color: 'var(--dsw-alias-label-primary)', font: 'var(--dsw-font-xs-13, 13px/20px inherit)' } },
+            h('span', { 'data-row-part': 'body', style: { display: 'flex', flex: '1 1 auto', alignItems: 'center', gap: 8, minWidth: 0, height: 28 } },
+              h('span', { 'data-row-part': 'content', style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, target.peerName),
+            ),
+            h('span', { style: { flex: 'none', fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' } }, 'P2P / 对端'),
+          ),
+        ),
       )
     }
 
-    /** Native-looking conversation view rendered inside the main panel area (sidebar & top chrome untouched). */
     // Last snapshot per remote session, kept for the lifetime of the page: switching
     // back (or reopening) renders the cached conversation immediately, then refreshes
     // in the background. Wiped on reload — the cache is memory only.
@@ -3209,6 +3323,7 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState('')
       const [sending, setSending] = useState(false)
       const [showPanel, setShowPanel] = useState(true)
+      const [openTurns, setOpenTurns] = useState({})
       const scrollRef = useRef(null)
       const stickBottomRef = useRef(true)
       const key = `${target.peer}:${target.id}`
@@ -3237,6 +3352,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         setDraft('')
+        setOpenTurns({})
         stickBottomRef.current = true
         const cached = remoteSessionCache.get(key)
         // Stale-while-revalidate: show the last snapshot instantly instead of
@@ -3259,7 +3375,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const el = scrollRef.current
         if (el !== null && stickBottomRef.current) el.scrollTop = el.scrollHeight
-      }, [session?.items?.length, session?.messages?.length])
+      }, [session?.items?.length, session?.messages?.length, openTurns])
 
       const send = async () => {
         const text = draft.trim()
@@ -3292,15 +3408,163 @@ window.__ModuleLoader__.load({
       const running = session?.state?.running === true
       const queue = Array.isArray(session?.state?.queue) ? session.state.queue : []
       const title = String(session?.title ?? target.title ?? '远端会话')
+      const turns = Array.isArray(session?.turns) ? session.turns : []
+      const turnByNumber = new Map(turns.map((s) => [s.turn, s]))
+      const maxTurn = turns.reduce((m, s) => Math.max(m, Number(s.turn) || 0), 0)
       const lastItem = rawItems.length > 0 ? rawItems[rawItems.length - 1] : null
 
-      const headerAction = (label, onClick) => h('button', {
-        type: 'button', onClick,
-        style: {
-          appearance: 'none', border: 'none', background: 'transparent', cursor: 'pointer',
-          fontSize: 12, color: 'var(--dsw-alias-label-secondary)', padding: '2px 6px', borderRadius: 6,
-        },
-      }, label)
+      // ---- Group items into turns (native Turn fold model) ----
+      // A user message is its own row. Items carrying `turn` group together; the
+      // turn's last assistant text is its answer (kept visible), everything else
+      // (thinking, tool calls, interim narration) is process content folded under
+      // 「已完成，用时 X」 for finished turns.
+      const groups = []
+      for (const item of rawItems) {
+        if (item.kind === 'user' || typeof item.turn !== 'number') {
+          groups.push({ kind: item.kind === 'user' ? 'user' : 'plain', key: String(item.id), item, items: [item] })
+          continue
+        }
+        const last = groups[groups.length - 1]
+        if (last !== undefined && last.kind === 'turn' && last.turn === item.turn) last.items.push(item)
+        else groups.push({ kind: 'turn', key: `turn-${item.turn}`, turn: item.turn, items: [item] })
+      }
+
+      const renderItem = (m, isLastRunning) => {
+        const k = String(m.id)
+        if (m.kind === 'thinking') return h(RemoteThinkingRow, { key: k, text: m.text, running: isLastRunning === true })
+        if (m.kind === 'tool') return h(RemoteToolRow, { key: k, text: m.text, detail: `${m.args ?? ''}\n${m.result ?? ''}`, running: false })
+        if (m.kind === 'assistant') return h('div', { key: k }, h(RemoteAssistantText, { text: m.text, streaming: isLastRunning === true }))
+        return null
+      }
+
+      const turnElements = []
+      for (const g of groups) {
+        if (g.kind === 'user') {
+          turnElements.push(h('div', { key: g.key, style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6, marginTop: 12 } },
+            h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 8, minWidth: 0, maxWidth: 'min(calc(var(--dsh-chat-content-width, 748px) * 0.702), 82%)' } },
+              h(RemoteUserMessage, { text: g.item.text, images: g.item.images ?? 0 }))))
+          continue
+        }
+        if (g.kind === 'plain') {
+          turnElements.push(h('div', { key: g.key, style: { margin: '4px 0 12px' } }, renderItem(g.item, false)))
+          continue
+        }
+        const span = turnByNumber.get(g.turn) ?? { turn: g.turn, startedAt: null, endedAt: null, reason: '' }
+        const turnRunning = running && g.turn === maxTurn && (span.endedAt == null)
+        // Last assistant text of the turn = the answer kept outside the fold.
+        let answerIdx = -1
+        for (let i = g.items.length - 1; i >= 0; i -= 1) {
+          if (g.items[i].kind === 'assistant' && String(g.items[i].text ?? '').trim() !== '') { answerIdx = i; break }
+        }
+        const answer = answerIdx >= 0 ? g.items[answerIdx] : null
+        const processItems = g.items.filter((_, i) => i !== answerIdx)
+        const hasProcess = processItems.length > 0
+        const open = turnRunning || openTurns[g.turn] === true
+        const durationMs = span.startedAt != null && span.endedAt != null ? span.endedAt - span.startedAt : null
+        const label = turnRunning
+          ? (span.startedAt != null ? null : '正在处理')
+          : (span.reason === 'aborted' || span.reason === 'interrupted' ? '已停止' : span.reason === 'error' ? '处理失败' : (durationMs != null ? `已完成，用时 ${formatRemoteDuration(Math.max(1000, durationMs))}` : '已完成'))
+        const toggle = () => setOpenTurns((cur) => ({ ...cur, [g.turn]: cur[g.turn] !== true }))
+        const children = []
+        if (hasProcess && !turnRunning && label !== null) {
+          children.push(h(RemoteTurnProcessBar, { key: `${g.key}-bar`, label, open, onToggle: toggle, expandable: true }))
+        }
+        if (open) {
+          for (const m of processItems) children.push(renderItem(m, turnRunning && m === lastItem))
+        }
+        if (answer !== null) {
+          children.push(h('div', { key: `${g.key}-answer`, style: { paddingTop: hasProcess && !turnRunning ? 12 : 4 } },
+            renderItem(answer, turnRunning && answer === lastItem)))
+        }
+        if (turnRunning && label === null) {
+          const startedAt = span.startedAt ?? Date.now()
+          children.push(h(RemoteRunningStatus, { key: `${g.key}-running`, startedAt }))
+        }
+        turnElements.push(h('div', { key: g.key, style: { display: 'flex', flexDirection: 'column', gap: 4 } }, children))
+      }
+
+      const composerCard = (() => {
+        const modelLabel = String(session?.model ?? '')
+        return h('div', { style: { flex: '0 0 auto', padding: '0 8px 8px' } },
+          h('div', { style: { maxWidth: 'calc(var(--dsh-chat-content-width, 760px) + 32px)', margin: '0 auto' } },
+            queue.length > 0
+              ? h('div', {
+                style: {
+                  display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, padding: '4px 10px',
+                  borderRadius: 10, background: 'var(--dsw-alias-interactive-bg-hover)',
+                  fontSize: 12, color: 'var(--dsw-alias-label-secondary)',
+                },
+              }, `${queue.length} 条排队消息`)
+              : null,
+            h('div', {
+              'data-composer-card': '',
+              style: {
+                boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 12, width: '100%',
+                paddingTop: 8,
+                borderRadius: 'var(--dsw-radius-panel, 28px)',
+                background: 'var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-1, #fff))',
+                boxShadow: 'var(--dsw-elevation-soft, 0 2px 12px rgba(0,0,0,.05))',
+                fontSize: 'var(--dsh-content-font-size, 14px)', lineHeight: 'calc(24px + var(--dsh-content-font-delta, 0px))',
+              },
+            },
+              h('textarea', {
+                value: draft,
+                onChange: (e) => setDraft(e.target.value),
+                onKeyDown: (e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
+                    e.preventDefault()
+                    void send()
+                  }
+                },
+                placeholder: `给 ${target.peerName} 上的这个会话发消息…`,
+                rows: 1,
+                style: {
+                  width: '100%', boxSizing: 'border-box', border: 'none', outline: 'none', resize: 'none', background: 'transparent',
+                  color: 'var(--dsw-alias-label-primary)', caretColor: 'var(--dsw-alias-state-business-primary)',
+                  font: 'inherit', lineHeight: 'inherit', minHeight: 36, padding: '4px 8px 0 14px',
+                },
+              }),
+              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '4px 8px 8px', minWidth: 0 } },
+                // left tools: native round 「+」 button
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 } },
+                  h('button', {
+                    type: 'button', disabled: true, 'aria-label': '添加',
+                    style: {
+                      display: 'grid', placeItems: 'center', flex: 'none', width: 32, height: 32, border: 'none', borderRadius: 999,
+                      background: 'var(--dsw-specific-selector)', color: 'var(--dsw-alias-label-primary)', opacity: 0.5, cursor: 'default',
+                    },
+                  }, uiPrimitives?.IconPlusOutlineMedium !== undefined ? h(uiPrimitives.IconPlusOutlineMedium, { size: 14 }) : '+'),
+                ),
+                // right controls: model chip + primary blue send button
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, marginLeft: 'auto' } },
+                  modelLabel !== ''
+                    ? h('span', {
+                      style: {
+                        display: 'inline-flex', alignItems: 'center', gap: 4, maxWidth: 260, height: 28, padding: '0 8px',
+                        borderRadius: 'var(--dsw-radius-sm, 8px)', color: 'var(--dsw-alias-label-secondary)',
+                        fontSize: 13, lineHeight: '20px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+                      },
+                    }, modelLabel)
+                    : null,
+                  h('button', {
+                    type: 'button',
+                    disabled: sending || draft.trim() === '',
+                    onClick: () => void send(),
+                    'aria-label': '发送',
+                    style: {
+                      display: 'grid', placeItems: 'center', flex: 'none', width: 32, height: 32, border: 'none', borderRadius: 999,
+                      background: 'var(--dsw-alias-button-info-fill)', color: 'var(--dsw-alias-label-on-color)',
+                      cursor: (sending || draft.trim() === '') ? 'default' : 'pointer',
+                      opacity: (sending || draft.trim() === '') ? 0.4 : 1, transition: 'background-color 100ms ease',
+                    },
+                  }, h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, 'aria-hidden': 'true' },
+                    h('path', { d: 'M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z', fill: 'currentColor' }))),
+                ),
+              ),
+            ),
+          ),
+        )
+      })()
 
       return h('div', {
         'data-dsb-remote-overlay': 'true',
@@ -3320,75 +3584,75 @@ window.__ModuleLoader__.load({
         },
         onClick: (e) => e.stopPropagation(),
       },
-        // Native-looking session header: title row + single 「对话」 tab, drawn for the remote session.
+        // Native session header: title row + 「对话」 tab.
         h('header', {
           style: {
             flex: 'none', display: 'flex', flexDirection: 'column', boxSizing: 'border-box',
-            padding: '10px 28px 0 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
-            minHeight: 76,
+            padding: '10px 28px 0 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)', minHeight: 76,
           },
         },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, minHeight: 30, minWidth: 0 } },
-            h('div', {
-              title,
-              style: {
-                fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap', minWidth: 0,
-              },
-            }, title),
-            h('span', {
-              style: {
-                flex: '0 0 auto', fontSize: 11, lineHeight: '16px', padding: '1px 7px', borderRadius: 999,
-                border: '0.5px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-secondary)',
-                whiteSpace: 'nowrap',
-              },
-            }, `远端 · ${target.peerName}`),
-            running
-              ? h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-state-business-primary)', flex: '0 0 auto' } }, '运行中')
-              : null,
-            h('span', { style: { flex: 1, minWidth: 8 } }),
-            headerAction(t('refresh'), () => void load(true)),
-            headerAction(showPanel ? '隐藏状态' : '显示状态', () => setShowPanel((v) => !v)),
-            h('button', {
-              type: 'button', onClick: () => bridgeUi.closeRemoteSession(),
-              style: {
-                appearance: 'none', border: '0.5px solid var(--dsw-alias-border-l3)', background: 'transparent',
-                color: 'var(--dsw-alias-label-primary)', cursor: 'pointer', fontSize: 12,
-                borderRadius: 6, padding: '1px 9px', flex: '0 0 auto',
-              },
-            }, '返回本机会话'),
+          h('div', { style: { display: 'flex', alignItems: 'center', minHeight: 30, minWidth: 0 } },
+            h('div', { style: { display: 'flex', flex: 1, alignItems: 'center', gap: 10, minWidth: 0 } },
+              h('div', {
+                title,
+                style: { maxWidth: 520, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 14, lineHeight: '20px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)' },
+              }, title),
+              h('span', {
+                style: {
+                  flex: 'none', fontSize: 12, lineHeight: '20px', color: 'var(--dsw-alias-label-tertiary)',
+                  display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap',
+                },
+              }, `远端 · ${target.peerName}`),
+              running ? h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-tertiary)', flex: 'none' } }, '运行中') : null,
+            ),
+            h('div', { style: { display: 'flex', flex: 'none', alignItems: 'center', gap: 8, marginLeft: 20 } },
+              h('button', {
+                type: 'button', title: t('refresh'), 'aria-label': t('refresh'), onClick: () => void load(true),
+                style: { display: 'grid', placeItems: 'center', width: 28, height: 28, border: 'none', background: 'transparent', borderRadius: 6, cursor: 'pointer', color: 'var(--dsw-alias-label-secondary)' },
+              }, uiPrimitives?.IconRefreshOutlineRegular !== undefined ? h(uiPrimitives.IconRefreshOutlineRegular, { size: 15 }) : '↻'),
+              h('button', {
+                type: 'button', title: showPanel ? '隐藏状态' : '显示状态', 'aria-label': showPanel ? '隐藏状态' : '显示状态',
+                onClick: () => setShowPanel((v) => !v),
+                style: { display: 'grid', placeItems: 'center', width: 28, height: 28, border: 'none', background: 'transparent', borderRadius: 6, cursor: 'pointer', color: 'var(--dsw-alias-label-secondary)' },
+              }, uiPrimitives?.IconFlatListOutlineRegular !== undefined ? h(uiPrimitives.IconFlatListOutlineRegular, { size: 15 }) : '▤'),
+              h('button', {
+                type: 'button', onClick: () => bridgeUi.closeRemoteSession(), title: '返回本机会话', 'aria-label': '关闭远端会话',
+                style: {
+                  display: 'grid', placeItems: 'center', width: 28, height: 28, border: 'none', background: 'transparent', borderRadius: 6,
+                  cursor: 'pointer', color: 'var(--dsw-alias-label-secondary)',
+                },
+              }, uiPrimitives?.IconCloseOutlineRegular !== undefined ? h(uiPrimitives.IconCloseOutlineRegular, { size: 15 }) : '✕'),
+            ),
           ),
-          h('div', { style: { display: 'flex', gap: 32, marginTop: 10, paddingLeft: 8 } },
-            h('span', {
-              style: {
-                position: 'relative', fontSize: 13, lineHeight: '16px', fontWeight: 500,
-                padding: '10px 10px 9px', margin: '-10px -10px 0',
-                color: 'var(--dsw-alias-state-business-primary)',
-              },
-            }, '对话',
-            h('span', {
-              style: {
-                position: 'absolute', left: 10, right: 10, bottom: -1, height: 2, borderRadius: 2,
-                background: 'var(--dsw-alias-state-business-primary)',
-              },
-            })),
+          h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', gap: '16px 20px', width: '100%', minWidth: 0, marginTop: 10, paddingLeft: 8 } },
+            h('div', { role: 'tablist', style: { display: 'flex', flexWrap: 'wrap', gap: 32, minWidth: 0, minHeight: 25 } },
+              h('button', {
+                type: 'button', role: 'tab', 'aria-selected': true,
+                style: {
+                  position: 'relative', boxSizing: 'border-box', minHeight: 35, margin: '-10px -10px 0', padding: '10px 10px 9px',
+                  border: 'none', background: 'transparent', fontSize: 13, lineHeight: '16px', fontWeight: 500,
+                  color: 'var(--dsw-alias-state-business-primary)', cursor: 'pointer',
+                },
+              }, '对话',
+              h('span', { style: { position: 'absolute', right: 10, bottom: -1, left: 10, height: 2, borderRadius: 2, background: 'var(--dsw-alias-state-business-primary)' } })),
+            ),
           ),
         ),
 
-        // Conversation + right-hand session panel.
-        h('div', { style: { flex: '1 1 auto', minHeight: 0, display: 'flex', overflow: 'hidden' } },
+        // Conversation + floating right-hand session card.
+        h('div', { style: { flex: '1 1 auto', minHeight: 0, position: 'relative', display: 'flex', overflow: 'hidden' } },
           h('div', {
             ref: scrollRef,
             onScroll: (e) => {
               const el = e.currentTarget
               stickBottomRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 140
             },
-            style: { flex: '1 1 auto', minWidth: 0, overflowY: 'auto', padding: '12px 24px 24px' },
+            style: { flex: '1 1 auto', minWidth: 0, overflowY: 'auto', overflowX: 'clip', padding: `16px ${showPanel ? '356px' : '16px'} 24px 24px` },
           },
             h('div', {
               style: {
                 maxWidth: 'var(--dsh-chat-content-width, 760px)', margin: '0 auto',
-                display: 'flex', flexDirection: 'column', gap: 6,
+                display: 'flex', flexDirection: 'column',
               },
             },
               loading && rawItems.length === 0
@@ -3397,48 +3661,7 @@ window.__ModuleLoader__.load({
               !loading && rawItems.length === 0 && error === ''
                 ? h('div', { style: { textAlign: 'center', padding: '60px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } }, t('sessionEmpty'))
                 : null,
-              rawItems.map((m, idx) => {
-                const k = String(m.id ?? idx)
-                if (m.kind === 'thinking') {
-                  return h(RemoteThinkingRow, {
-                    key: k, text: m.text, running: running && lastItem === m,
-                  })
-                }
-                if (m.kind === 'tool') {
-                  return h(RemoteToolRow, {
-                    key: k, text: m.text, detail: `${m.args ?? ''}\n${m.result ?? ''}`, running: false,
-                  })
-                }
-                if (m.kind === 'user') {
-                  return h('div', { key: k, style: { display: 'flex', justifyContent: 'flex-end', margin: '14px 0 8px' } },
-                    h('div', {
-                      style: {
-                        maxWidth: 'min(calc(var(--dsh-chat-content-width, 760px) * 0.702), 82%)',
-                        padding: '10px 14px', borderRadius: 14,
-                        background: 'var(--dsw-alias-bg-layer-2, var(--dsw-alias-interactive-bg-hover, #f0f2f5))',
-                        fontSize: 'var(--dsh-content-font-size, 14px)', lineHeight: 1.65,
-                        whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-                      },
-                    }, m.images > 0 ? `[${m.images} 张图片]\n` : '', m.text),
-                  )
-                }
-                return h('div', {
-                  key: k,
-                  style: {
-                    margin: '4px 0 12px', fontSize: 'var(--dsh-content-font-size, 14px)', lineHeight: 1.75,
-                    whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-                  },
-                }, m.text)
-              }),
-              running
-                ? h('div', {
-                  style: {
-                    fontSize: 12.5, color: 'var(--dsw-alias-label-secondary)', marginTop: 6,
-                    display: 'inline-flex', alignItems: 'center', gap: 6,
-                  },
-                  'data-shimmer-decoration': true,
-                }, '深度求索中…')
-                : null,
+              ...turnElements,
               error !== ''
                 ? h('div', { style: { fontSize: 12, color: T.err, marginTop: 8 } }, `连接远端会话失败：${error}`)
                 : null,
@@ -3449,68 +3672,30 @@ window.__ModuleLoader__.load({
             : null,
         ),
 
-        // Native-looking composer.
-        h('div', { style: { flex: '0 0 auto', padding: '0 24px 8px' } },
-          h('div', { style: { maxWidth: 'calc(var(--dsh-chat-content-width, 760px) + 32px)', margin: '0 auto' } },
-            queue.length > 0
-              ? h('div', {
-                style: {
-                  display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, padding: '4px 10px',
-                  borderRadius: 10, background: 'var(--dsw-alias-interactive-bg-hover)',
-                  fontSize: 12, color: 'var(--dsw-alias-label-secondary)',
-                },
-              }, `${queue.length} 条排队消息`)
-              : null,
-            h('div', {
-              style: {
-                display: 'flex', flexDirection: 'column', gap: 12, boxSizing: 'border-box',
-                padding: '8px 12px 8px 16px',
-                borderRadius: 'var(--dsw-radius-panel, 16px)',
-                background: 'var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-1, #fff))',
-                boxShadow: 'var(--dsw-elevation-soft, 0 2px 12px rgba(0,0,0,.05))',
-                fontSize: 'var(--dsh-content-font-size, 14px)', lineHeight: '24px',
-              },
-            },
-              h('textarea', {
-                value: draft,
-                onChange: (e) => setDraft(e.target.value),
-                onKeyDown: (e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
-                    e.preventDefault()
-                    void send()
-                  }
-                },
-                placeholder: `给 ${target.peerName} 上的这个会话发消息…`,
-                rows: 1,
-                style: {
-                  width: '100%', border: 'none', outline: 'none', resize: 'none', background: 'transparent',
-                  color: 'inherit', font: 'inherit', lineHeight: '24px', minHeight: 24,
-                  padding: '6px 0 0', boxSizing: 'border-box',
-                },
-              }),
-              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
-                h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary, #999)' } }, `${target.peerName} · Enter 发送`),
-                h('button', {
-                  type: 'button',
-                  disabled: sending || draft.trim() === '',
-                  onClick: () => void send(),
-                  'aria-label': '发送',
-                  style: {
-                    appearance: 'none', border: 'none', borderRadius: 999, width: 30, height: 30,
-                    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-                    background: (sending || draft.trim() === '')
-                      ? 'var(--dsw-alias-bg-layer-3, #e5e9f0)'
-                      : 'var(--dsw-alias-state-business-primary, #2f6fed)',
-                    color: (sending || draft.trim() === '') ? 'var(--dsw-alias-label-tertiary, #999)' : '#fff',
-                    cursor: (sending || draft.trim() === '') ? 'default' : 'pointer',
-                    fontSize: 15, fontWeight: 700,
-                  },
-                }, '↑'),
-              ),
-            ),
-          ),
-        ),
+        composerCard,
       )
+    }
+
+    /** Native 「深度求索中，用时 …」 blue shimmer line with a live one-second clock. */
+    function RemoteRunningStatus({ startedAt }) {
+      const [now, setNow] = useState(() => Date.now())
+      useEffect(() => {
+        const id = setInterval(() => setNow(Date.now()), 1000)
+        return () => clearInterval(id)
+      }, [])
+      const secs = Math.max(1, Math.floor((now - (Number(startedAt) || now)) / 1000))
+      const m = Math.floor(secs / 60)
+      const s = secs % 60
+      const duration = m > 0 ? `${m}分${s}秒` : `${s}秒`
+      return h('div', {
+        style: {
+          display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 4,
+          fontSize: 'calc(var(--dsh-content-font-size, 14px) - 2px)', lineHeight: 22,
+          color: 'var(--dsw-alias-label-deep-diving)',
+          ['--dsw-alias-label-shimmer']: 'var(--dsw-alias-label-deep-diving-shimmer)',
+        },
+      }, h('span', { style: { fontVariantNumeric: 'tabular-nums' } },
+        h(RemoteShimmer, { text: `深度求索中，用时 ${duration} ···` })))
     }
 
     function DevicesPage({ onClose }) {

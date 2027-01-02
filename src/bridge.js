@@ -202,12 +202,13 @@ function extractRichSessionItems(events, limit = 160) {
       const content = Array.isArray(msg.content) ? msg.content : []
       const thinking = content.filter((c) => c?.type === 'reasoning' || c?.type === 'thinking').map((c) => c.text ?? '').join('\n').trim()
       const text = content.filter((c) => c?.type === 'text').map((c) => c.text ?? '').join('\n').trim()
-      if (thinking !== '') items.push({ id: `${ev.seq}:think`, kind: 'thinking', text: thinking, time: ev.time })
-      if (text !== '') items.push({ id: `${ev.seq}:text`, kind: 'assistant', role: 'assistant', text, time: ev.time })
+      const turn = typeof d.turn === 'number' ? d.turn : undefined
+      if (thinking !== '') items.push({ id: `${ev.seq}:think`, kind: 'thinking', text: thinking, time: ev.time, turn })
+      if (text !== '') items.push({ id: `${ev.seq}:text`, kind: 'assistant', role: 'assistant', text, time: ev.time, turn })
     } else if (t === 'tool/call') {
       const name = String(d.name ?? 'tool')
       const label = briefToolLabel(name, d.arguments)
-      const item = { id: `tool:${ev.seq}`, kind: 'tool', toolName: name, text: label, args: typeof d.arguments === 'string' ? d.arguments : JSON.stringify(d.arguments ?? {}), result: '', time: ev.time }
+      const item = { id: `tool:${ev.seq}`, kind: 'tool', toolName: name, text: label, args: typeof d.arguments === 'string' ? d.arguments : JSON.stringify(d.arguments ?? {}), result: '', time: ev.time, turn: typeof d.turn === 'number' ? d.turn : undefined }
       items.push(item)
       toolByCall.set(String(d.callId ?? ''), item)
     } else if (t === 'tool/result') {
@@ -218,8 +219,55 @@ function extractRichSessionItems(events, limit = 160) {
       if (item !== undefined) item.result = rawOut.slice(0, 2400)
     }
   }
-  // Attach role='assistant' only to assistant items for callers that only read role.
-  return items.slice(-Math.max(10, Math.min(400, limit)))
+  // Keep the newest items up to the limit. The caller's limit is maxMessages * 3 (min 240),
+  // so one long turn (hundreds of tool rows) fills the budget with its own process rows and
+  // pushes the earlier conversation out. Those rows are folded anyway — cap the per-turn
+  // process rows so more turns survive in the window.
+  // A single long turn can emit hundreds of tool/thinking rows; cap each turn's
+  // process rows (its assistant answer is always kept) so the trailing window
+  // still contains earlier turns of the conversation.
+  const cap = Math.max(10, Math.min(400, limit))
+  const MAX_PROCESS_PER_TURN = 60
+  const byTurn = new Map()
+  for (const item of items) {
+    if (item.kind === 'assistant' || item.kind === 'user' || typeof item.turn !== 'number') continue
+    if (!byTurn.has(item.turn)) byTurn.set(item.turn, [])
+    byTurn.get(item.turn).push(item)
+  }
+  const drop = new Set()
+  for (const list of byTurn.values()) {
+    if (list.length <= MAX_PROCESS_PER_TURN) continue
+    for (const item of list.slice(0, list.length - MAX_PROCESS_PER_TURN)) drop.add(item)
+  }
+  return items.filter((item) => !drop.has(item)).slice(-cap)
+}
+
+/** Turn spans (start/end timestamps + reason) used by the remote view to fold process rows like the native chat. */
+function extractTurnSpans(events, limit = 120) {
+  const spans = new Map()
+  for (const ev of events ?? []) {
+    const d = ev?.data ?? {}
+    if (ev?.type === 'turn/start' && typeof d.turn === 'number') {
+      spans.set(d.turn, { turn: d.turn, startedAt: ev.time, endedAt: null, reason: '' })
+    } else if (ev?.type === 'turn/end' && typeof d.turn === 'number') {
+      const span = spans.get(d.turn) ?? { turn: d.turn, startedAt: null, endedAt: null, reason: '' }
+      span.endedAt = ev.time
+      span.reason = String(d.reason?.kind ?? '')
+      spans.set(d.turn, span)
+    }
+  }
+  return [...spans.values()].slice(-Math.max(10, limit))
+}
+
+/** The model name of the latest assistant message — shown in the composer like the native model picker. */
+function extractLastModel(events) {
+  let model = ''
+  for (const ev of events ?? []) {
+    if (ev?.type !== 'assistant/message') continue
+    const src = ev?.data?.message?.source
+    if (typeof src?.model === 'string' && src.model !== '') model = src.model
+  }
+  return model
 }
 
 function textOfMessage(message) {
@@ -1876,6 +1924,8 @@ export class DeviceBridge {
     const t4 = Date.now()
     const titleSnapshot = await this.ctx.sessionQuery.readTitle(sessionId)
     const t5 = Date.now()
+    const turns = extractTurnSpans(snapshot.events)
+    const model = extractLastModel(snapshot.events)
     this.lastSessionTiming = {
       at: Date.now(), sessionId,
       read: t1 - t0, messages: t2 - t1, extract: t3 - t2, state: t4 - t3, title: t5 - t4, total: t5 - t0,
@@ -1886,6 +1936,8 @@ export class DeviceBridge {
       cwd: snapshot.session.cwd ?? '',
       messages: sliced,
       items: richItems,
+      turns,
+      model,
       truncated: messages.length > sliced.length,
       state,
     }
