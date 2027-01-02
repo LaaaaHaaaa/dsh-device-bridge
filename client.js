@@ -3811,7 +3811,10 @@ window.__ModuleLoader__.load({
       const [showPanel, setShowPanel] = useState(true)
       // 「原生页面」 tab: the peer's own DSH Web UI in an iframe, served by the
       // bridge's local proxy over the encrypted P2P tunnel.
-      const [nativeView, setNativeView] = useState(false)
+      // DEFAULT: the native page — opening a remote session lands here and
+      // loads its native DSH Web UI automatically; the recreated 「对话」 is one
+      // click away on its tab.
+      const [nativeView, setNativeView] = useState(true)
       const [nativeUrl, setNativeUrl] = useState('')
       const [nativeBusy, setNativeBusy] = useState(false)
       const [nativeError, setNativeError] = useState('')
@@ -3845,7 +3848,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         setDraft('')
         setOpenTurns({})
-        setNativeView(false)
+        setNativeView(true)
         setNativeUrl('')
         setNativeError('')
         setNativeBusy(false)
@@ -3881,6 +3884,7 @@ window.__ModuleLoader__.load({
         try {
           const result = await api('web/native', { peer: target.peer, sessionId: target.id }, 30_000)
           if (keyRef.current !== key) return
+          if (String(result?.url ?? '') === '') throw new Error('远端没有返回原生页面地址')
           // The iframe must be same-site with THIS page or the DSH auth cookie
           // (SameSite=Strict) is not sent in the third-party iframe context and
           // the page stays blank after its 401. Proxy answers on 127.0.0.1;
@@ -3903,6 +3907,14 @@ window.__ModuleLoader__.load({
           if (keyRef.current === key) setNativeBusy(false)
         }
       }, [key, nativeUrl, nativeBusy, target.peer, target.id, target.sessionId, target.title])
+
+      // Auto-load the default native page: the tab is already selected, so fill
+      // the iframe without requiring a second click. The guard triple keeps
+      // this from looping (busy set synchronously, error blocked, missing URL
+      // is turned into an error above).
+      useEffect(() => {
+        if (nativeView && nativeUrl === '' && !nativeBusy && nativeError === '') void openNative()
+      }, [nativeView, nativeUrl, nativeBusy, nativeError, openNative])
 
       const send = async () => {
         const text = draft.trim()
