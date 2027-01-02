@@ -25,6 +25,13 @@ const OPEN_TIMEOUT_MS = 12_000
  * `failed` / `closed` / data-channel close still tear down immediately.
  */
 const DISCONNECT_GRACE_MS = 15_000
+/**
+ * Keep each tunnel data-channel message well below the SCTP message size that
+ * werift reliably delivers (observed: ~22KB JSON messages silently dropped,
+ * a 4122-byte tail arriving as the only chunk — the page then starts in the
+ * middle of its HTML). 4KB raw → ~5.5KB JSON per message.
+ */
+const TUNNEL_CHUNK_BYTES = 4096
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -365,8 +372,8 @@ export class P2PManager {
         if (ended) return
         const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer)
         // Keep each data-channel message small enough for SCTP / the mux.
-        for (let offset = 0; offset < buf.length; offset += 16 * 1024) {
-          send({ kind: 'tunnel-data', tunnelId, data: buf.subarray(offset, offset + 16 * 1024).toString('base64') })
+        for (let offset = 0; offset < buf.length; offset += TUNNEL_CHUNK_BYTES) {
+          send({ kind: 'tunnel-data', tunnelId, data: buf.subarray(offset, offset + TUNNEL_CHUNK_BYTES).toString('base64') })
         }
       },
       end() {
@@ -402,7 +409,11 @@ export class P2PManager {
         try { socket.destroy() } catch { /* already closed */ }
       }
       socket.on('data', (buf) => {
-        try { entry.channel.send(JSON.stringify({ kind: 'tunnel-data', tunnelId: id, data: buf.toString('base64') })) } catch { /* channel closing */ }
+        for (let offset = 0; offset < buf.length; offset += TUNNEL_CHUNK_BYTES) {
+          try {
+            entry.channel.send(JSON.stringify({ kind: 'tunnel-data', tunnelId: id, data: buf.subarray(offset, offset + TUNNEL_CHUNK_BYTES).toString('base64') }))
+          } catch { /* channel closing */ }
+        }
       })
       socket.on('close', finish)
       socket.on('error', finish)

@@ -29,6 +29,8 @@
  */
 import http from 'node:http'
 import net from 'node:net'
+import fs from 'node:fs'
+const dbg = (line) => { try { fs.appendFileSync('/tmp/dsb-native-debug.log', `${new Date().toISOString()} ${line}\n`) } catch {} }
 
 const BIND_HOST = '127.0.0.1'
 const DEFAULT_PROXY_PORT = 31881
@@ -199,13 +201,20 @@ export class NativeWebProxy {
       }
     } catch { /* malformed URL: pass through as-is */ }
 
+    // No keep-alive pooling over the tunnel: an idle time-shared socket on the
+    // loopback tunnel listener can be rubber-stamped by the agent onto a tunnel
+    // that has since gone away (observed llhttp "Expected HTTP/" parse errors
+    // on the second request). One tunnel per browser request is predictable;
+    // upgrade sockets keep their own dedicated tunnel anyway.
     const upstream = http.request({
       host: '127.0.0.1', port: this.tunnelPort, method: req.method ?? 'GET',
-      path: upstreamPath, headers: this.#upstreamHeaders(req.headers, target),
+      path: upstreamPath, headers: { ...this.#upstreamHeaders(req.headers, target), connection: 'close' },
+      agent: false,
     })
 
-    upstream.on('response', (incoming) => this.#relayResponse(res, incoming, sessionId))
-    upstream.on('error', (error) => {
+    dbg(`request ${req.method} ${String(upstreamPath).slice(0, 60)} session=${sessionId}`)
+    upstream.on('response', (incoming) => { dbg(`response ${incoming.statusCode} len=${incoming.headers['content-length']} ct=${incoming.headers['content-type']}`); this.#relayResponse(res, incoming, sessionId) })
+    upstream.on('error', (error) => { dbg(`upstream error ${error?.message} ${error?.code ?? ''}`);
       if (!res.headersSent) {
         res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
         res.end(`无法连接远端 DSH 原生页面：${error?.message ?? error}`)
@@ -313,15 +322,15 @@ export class NativeWebProxy {
     let tunnel
     try {
       tunnel = this.bridge.p2p.openTunnel(target.peerId, { host: '127.0.0.1', port: target.remotePort }, {
-        onData: (buf) => { try { socket.write(buf) } catch { /* closed */ } },
+        onData: (buf) => { dbg(`tunnel returns ${buf.length} ${JSON.stringify(buf.subarray(0, 300).toString('latin1'))}`); try { socket.write(buf) } catch { /* closed */ } },
         onClose: () => { try { socket.end() } catch { /* closed */ } },
       })
     } catch {
       socket.destroy()
       return
     }
-    socket.on('data', (buf) => tunnel.write(buf))
-    socket.on('close', () => tunnel.end())
+    socket.on('data', (buf) => { dbg(`tunnel-listener data ${buf.length} ${JSON.stringify(buf.subarray(0, 24).toString('latin1'))}`); tunnel.write(buf) })
+    socket.on('close', () => { dbg('tunnel-listener close'); tunnel.end() })
     socket.on('error', () => tunnel.end())
     socket.on('end', () => tunnel.end())
   }
