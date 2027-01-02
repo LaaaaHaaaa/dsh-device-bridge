@@ -53,7 +53,7 @@ function readJson(req) {
   })
 }
 
-export function registerRoutes(ctx, bridge, logger = console) {
+export function registerRoutes(ctx, bridge, logger = console, webProxy = null) {
   ctx.inject(['webServer'], (webCtx) => {
     bridge.webServer = webCtx.webServer
     const route = (handler) =>
@@ -384,6 +384,40 @@ export function registerRoutes(ctx, bridge, logger = console) {
           return undefined
         }
         return bridge.call(peer, target[0], target[1], target[2])
+      }
+
+      // ── Native page: the peer's real DSH Web UI, served by the local proxy ──
+      // Self-check for the native-page prerequisites (never returns the token itself).
+      if (req.method === 'GET' && path === 'web/native-info') {
+        const info = bridge.webNative()
+        return {
+          ok: info.ok === true, origin: info.origin, port: info.port, protocol: info.protocol,
+          tokenAvailable: info.tokenAvailable === true,
+          token: info.token,
+          proxyPort: webProxy?.proxyPort ?? 0,
+          proxyUrl: webProxy?.publicOrigin ?? '',
+        }
+      }
+      if (req.method === 'POST' && path === 'web/native') {
+        const body = await readJson(req)
+        const peer = String(body.peer ?? '')
+        const sessionId = String(body.sessionId ?? '')
+        if (peer === '' || peer === 'local') throw new Error('原生页面只用于远端设备')
+        if (webProxy === null) throw new Error('原生页面代理不可用')
+        await webProxy.start()
+        if (webProxy.proxyPort === 0) throw new Error('原生页面代理未启动')
+        const info = await bridge.call(peer, 'web.native', {}, 20_000)
+        if (info === null || info === undefined || info.ok === false) {
+          throw new Error(String(info?.error ?? '远端没有可用的 DSH Web 服务'))
+        }
+        const selected = webProxy.select(peer, sessionId, info)
+        return {
+          url: selected.url,
+          tokenAvailable: selected.tokenAvailable,
+          origin: info.origin,
+          port: info.port,
+          protocol: info.protocol,
+        }
       }
 
       if (req.method === 'GET' && path === 'workspace-catalog') {

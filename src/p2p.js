@@ -11,6 +11,8 @@
  * relay instead of failing the whole plugin.
  */
 
+import net from 'node:net'
+
 const P2P_CHANNEL = 'dsh-device-bridge'
 const ICE_TIMEOUT_MS = 1_000
 const OPEN_TIMEOUT_MS = 12_000
@@ -215,7 +217,7 @@ export class P2PManager {
 
   #wire(peerId, pc, channel) {
     const previous = this.connections.get(peerId)
-    const entry = { pc, channel, pending: new Map(), closed: false, graceTimer: null, lastState: pc.connectionState }
+    const entry = { pc, channel, pending: new Map(), tunnels: new Map(), closed: false, graceTimer: null, lastState: pc.connectionState }
     this.connections.set(peerId, entry)
     // A fresh offer replaces the pairing's old connection. Retire the old one
     // quietly (its late handlers must not clobber the new entry's state).
@@ -234,6 +236,11 @@ export class P2PManager {
       }
       for (const reject of entry.pending.values()) reject(new Error('P2P connection closed'))
       entry.pending.clear()
+      for (const tunnel of entry.tunnels.values()) {
+        try { tunnel.socket?.destroy() } catch { /* already closed */ }
+        try { tunnel.onClose?.() } catch { /* listener error */ }
+      }
+      entry.tunnels.clear()
     }
     pc.onconnectionstatechange = () => {
       const state = pc.connectionState
@@ -271,6 +278,10 @@ export class P2PManager {
       try {
         message = JSON.parse(String(event.data))
       } catch {
+        return
+      }
+      if (message?.kind === 'tunnel-open' || message?.kind === 'tunnel-data' || message?.kind === 'tunnel-close') {
+        this.#handleTunnelMessage(entry, message)
         return
       }
       if (message?.kind === 'response') {
@@ -323,6 +334,93 @@ export class P2PManager {
       })
       entry.channel.send(JSON.stringify({ kind: 'envelope', envelope }))
     })
+  }
+
+  /**
+   * Open a raw TCP tunnel through this peer's open P2P channel. The only
+   * permitted target is this bridge host's own loopback DSH Web listener:
+   * the native-page proxy in the UI needs it so the remote's real web app
+   * (HTTP + WebSocket, any path) can be served on a local origin.
+   *
+   * @param peerId paired peer whose channel carries the bytes.
+   * @param target {host,port} loopback target on the peer side.
+   * @param handlers onData(Buffer) / onClose() for bytes coming back.
+   * @returns handle with write(Buffer) and end().
+   */
+  openTunnel(peerId, target, handlers = {}) {
+    const entry = this.connections.get(peerId)
+    if (entry === undefined || entry.channel.readyState !== 'open') throw new Error('P2P channel is not open')
+    // The receiving side decides what a tunnel may reach (its own loopback DSH
+    // web listener only). The initiator just names the byte stream.
+    const tunnelId = `tun-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+    entry.tunnels.set(tunnelId, { onData: handlers.onData, onClose: handlers.onClose, socket: null })
+    entry.channel.send(JSON.stringify({ kind: 'tunnel-open', tunnelId }))
+    let ended = false
+    const send = (payload) => {
+      try { entry.channel.send(JSON.stringify(payload)) } catch { /* channel closing */ }
+    }
+    return {
+      tunnelId,
+      write(buffer) {
+        if (ended) return
+        const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer)
+        // Keep each data-channel message small enough for SCTP / the mux.
+        for (let offset = 0; offset < buf.length; offset += 16 * 1024) {
+          send({ kind: 'tunnel-data', tunnelId, data: buf.subarray(offset, offset + 16 * 1024).toString('base64') })
+        }
+      },
+      end() {
+        if (ended) return
+        ended = true
+        send({ kind: 'tunnel-close', tunnelId })
+        entry.tunnels.delete(tunnelId)
+      },
+    }
+  }
+
+  /**
+   * Serve the peer-initiated side of a native-page tunnel: connect to our own
+   * loopback web listener and relay its bytes back over the data channel.
+   * The offer carries no target — the accepted destination is always fixed to
+   * this host's DSH Web port (no SSRF to arbitrary local ports).
+   */
+  #handleTunnelMessage(entry, message) {
+    const id = message.tunnelId
+    if (typeof id !== 'string' || id === '') return
+    if (message.kind === 'tunnel-open') {
+      const allowed = typeof this.bridge.webTarget === 'function' ? this.bridge.webTarget() : null
+      if (allowed === null) return
+      if (entry.tunnels.has(id)) return
+      const socket = net.connect({ host: allowed.host, port: allowed.port })
+      entry.tunnels.set(id, { socket, onData: undefined, onClose: undefined })
+      let closed = false
+      const finish = () => {
+        if (closed) return
+        closed = true
+        entry.tunnels.delete(id)
+        try { entry.channel.send(JSON.stringify({ kind: 'tunnel-close', tunnelId: id })) } catch { /* channel closing */ }
+        try { socket.destroy() } catch { /* already closed */ }
+      }
+      socket.on('data', (buf) => {
+        try { entry.channel.send(JSON.stringify({ kind: 'tunnel-data', tunnelId: id, data: buf.toString('base64') })) } catch { /* channel closing */ }
+      })
+      socket.on('close', finish)
+      socket.on('error', finish)
+      return
+    }
+    const tunnel = entry.tunnels.get(id)
+    if (tunnel === undefined) return
+    if (message.kind === 'tunnel-data') {
+      const buf = Buffer.from(String(message.data ?? ''), 'base64')
+      if (tunnel.socket !== null && tunnel.socket !== undefined) tunnel.socket.write(buf)
+      else tunnel.onData?.(buf)
+      return
+    }
+    if (message.kind === 'tunnel-close') {
+      entry.tunnels.delete(id)
+      try { tunnel.socket?.end() } catch { /* already closed */ }
+      try { tunnel.onClose?.() } catch { /* listener error */ }
+    }
   }
 
   /** Close one superseded/abandoned connection without touching the current state. */

@@ -480,6 +480,56 @@ export class DeviceBridge {
     return collectNetworkAddresses(this.port ?? this.store.settings.listenPort)
   }
 
+  /** This host's own loopback DSH Web target — the ONLY destination a P2P tunnel may reach. */
+  webTarget() {
+    const server = this.ctx.get?.('webServer') ?? this.webServer
+    const port = server?.port
+    if (typeof port !== 'number' || port <= 0) return null
+    return { host: '127.0.0.1', port }
+  }
+
+  /**
+   * Describe this host's DSH Web UI for a paired peer: its local origin and a
+   * login URL carrying the process launch token (minted by the ordinary
+   * host-authentication-token entry-url contribution — the same one the
+   * startup banner prints). Returned over the encrypted peer channel only;
+   * never store or log the token.
+   */
+  webNative() {
+    const server = this.ctx.get?.('webServer') ?? this.webServer
+    const port = server?.port
+    if (typeof port !== 'number' || port <= 0) {
+      return { ok: false, error: '本机没有运行中的 DSH Web 服务' }
+    }
+    let origin = ''
+    try { origin = server.getOrigin() } catch { origin = `http://127.0.0.1:${port}` }
+    let token = ''
+    try {
+      const base = this.ctx.get?.('webApp')?.getAdvertisedUrl?.() ?? `${origin}/`
+      const entries = []
+      // Re-ask the installed auth plugin(s) for their entry URL: the same
+      // webserver/entry-url event dsh-web-app fires at startup.
+      this.ctx.emit(server, 'webserver/entry-url', base, entries)
+      for (const entry of entries) {
+        try {
+          const url = new URL(entry.url)
+          const candidate = url.searchParams.get('token')
+          if (typeof candidate === 'string' && candidate !== '') { token = candidate; break }
+        } catch { /* not a URL */ }
+      }
+    } catch (error) {
+      this.logger?.warn?.(`[device-bridge] webNative entry-url: ${error?.message ?? error}`)
+    }
+    return {
+      ok: true,
+      origin,
+      port,
+      protocol: server.protocol ?? 'http:',
+      token,
+      tokenAvailable: token !== '',
+    }
+  }
+
   /** Public provider URLs the host currently accepts for this bridge's peer API. */
   setProviderUrls(urls) {
     this.providerUrls = Array.isArray(urls) ? urls.filter((url) => typeof url === 'string' && /^https?:\/\//.test(url)) : []
@@ -1621,6 +1671,10 @@ export class DeviceBridge {
         return this.p2p.handleOffer(peer.id, params)
       case 'p2p.state':
         return { state: this.p2p.state(peer.id), available: this.p2p.available !== false }
+      case 'web.native':
+        // The peer's own DSH Web UI: origin + a browser login URL/token so the
+        // local native-page proxy can serve that real web app in an iframe.
+        return this.webNative()
       case 'workspaces.list':
         return this.localWorkspaces()
       case 'workspace.query':

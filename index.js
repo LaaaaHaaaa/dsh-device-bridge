@@ -11,6 +11,7 @@
 import { BridgeStore } from './src/store.js'
 import { DeviceBridge } from './src/bridge.js'
 import { registerRoutes } from './src/routes.js'
+import { NativeWebProxy } from './src/web-proxy.js'
 import { registerTools } from './src/tools.js'
 
 export const name = 'dsh-device-bridge'
@@ -31,6 +32,13 @@ export function apply(ctx, config = {}) {
     logger.error?.(`[device-bridge] failed to start peer listener: ${error?.stack ?? error}`)
   })
 
-  registerRoutes(ctx, bridge, logger)
+  // Native-page proxy: the peer's own DSH Web UI served on a local origin.
+  const webProxy = new NativeWebProxy({ bridge, logger })
+  ctx.effect(() => () => { webProxy.stop() }, 'device-bridge: native page proxy')
+  webProxy.start().catch((error) => {
+    logger.warn?.(`[device-bridge] native page proxy unavailable: ${error?.message ?? error}`)
+  })
+
+  registerRoutes(ctx, bridge, logger, webProxy)
   registerTools(ctx, bridge, logger)
 }

@@ -3809,6 +3809,12 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState('')
       const [sending, setSending] = useState(false)
       const [showPanel, setShowPanel] = useState(true)
+      // 「原生页面」 tab: the peer's own DSH Web UI in an iframe, served by the
+      // bridge's local proxy over the encrypted P2P tunnel.
+      const [nativeView, setNativeView] = useState(false)
+      const [nativeUrl, setNativeUrl] = useState('')
+      const [nativeBusy, setNativeBusy] = useState(false)
+      const [nativeError, setNativeError] = useState('')
       const [openTurns, setOpenTurns] = useState({})
       const scrollRef = useRef(null)
       const stickBottomRef = useRef(true)
@@ -3839,6 +3845,10 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         setDraft('')
         setOpenTurns({})
+        setNativeView(false)
+        setNativeUrl('')
+        setNativeError('')
+        setNativeBusy(false)
         stickBottomRef.current = true
         const cached = remoteSessionCache.get(key)
         // Stale-while-revalidate: show the last snapshot instantly instead of
@@ -3862,6 +3872,23 @@ window.__ModuleLoader__.load({
         const el = scrollRef.current
         if (el !== null && stickBottomRef.current) el.scrollTop = el.scrollHeight
       }, [session?.items?.length, session?.messages?.length, openTurns])
+
+      const openNative = useCallback(async () => {
+        setNativeView(true)
+        if (nativeUrl !== '' || nativeBusy) return
+        setNativeBusy(true)
+        setNativeError('')
+        try {
+          const result = await api('web/native', { peer: target.peer, sessionId: target.id }, 30_000)
+          if (keyRef.current !== key) return
+          setNativeUrl(String(result.url ?? ''))
+        } catch (failure) {
+          if (keyRef.current !== key) return
+          setNativeError(String(failure?.message ?? failure))
+        } finally {
+          if (keyRef.current === key) setNativeBusy(false)
+        }
+      }, [key, nativeUrl, nativeBusy, target.peer, target.id, target.sessionId, target.title])
 
       const send = async () => {
         const text = draft.trim()
@@ -4091,20 +4118,59 @@ window.__ModuleLoader__.load({
           h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', gap: '16px 20px', width: '100%', minWidth: 0, marginTop: 10, paddingLeft: 8 } },
             h('div', { role: 'tablist', style: { display: 'flex', flexWrap: 'wrap', gap: 32, minWidth: 0, minHeight: 25 } },
               h('button', {
-                type: 'button', role: 'tab', 'aria-selected': true,
+                type: 'button', role: 'tab', 'aria-selected': !nativeView,
+                onClick: () => setNativeView(false),
                 style: {
                   position: 'relative', boxSizing: 'border-box', minHeight: 35, margin: '-10px -10px 0', padding: '10px 10px 9px',
                   border: 'none', background: 'transparent', fontSize: 13, lineHeight: '16px', fontWeight: 500,
-                  color: 'var(--dsw-alias-state-business-primary)', cursor: 'pointer',
+                  color: nativeView ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-state-business-primary)', cursor: 'pointer',
                 },
               }, '对话',
-              h('span', { style: { position: 'absolute', right: 10, bottom: -1, left: 10, height: 2, borderRadius: 2, background: 'var(--dsw-alias-state-business-primary)' } })),
+              !nativeView ? h('span', { style: { position: 'absolute', right: 10, bottom: -1, left: 10, height: 2, borderRadius: 2, background: 'var(--dsw-alias-state-business-primary)' } }) : null),
+              h('button', {
+                type: 'button', role: 'tab', 'aria-selected': nativeView, 'data-dsb-native-tab': '',
+                onClick: () => void openNative(),
+                style: {
+                  position: 'relative', boxSizing: 'border-box', minHeight: 35, margin: '-10px -10px 0', padding: '10px 10px 9px',
+                  border: 'none', background: 'transparent', fontSize: 13, lineHeight: '16px', fontWeight: 500,
+                  color: nativeView ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-secondary)', cursor: 'pointer',
+                },
+              }, '原生页面',
+              nativeView ? h('span', { style: { position: 'absolute', right: 10, bottom: -1, left: 10, height: 2, borderRadius: 2, background: 'var(--dsw-alias-state-business-primary)' } }) : null),
             ),
           ),
         ),
 
+        // Native page tab: the peer's own DSH Web app in an iframe.
+        nativeView
+          ? h('div', {
+            'data-dsb-native-page': 'true',
+            style: { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', position: 'relative', background: '#fff' },
+          },
+            nativeError !== ''
+              ? h('div', { style: { padding: '48px 24px', textAlign: 'center', fontSize: 13, color: T.err } },
+                  `无法打开原生页面：${nativeError}`,
+                  h('div', { style: { marginTop: 12 } },
+                    h('button', {
+                      type: 'button',
+                      onClick: () => { setNativeError(''); setNativeUrl(''); void openNative() },
+                      style: { height: 30, padding: '0 14px', borderRadius: 8, border: '0.5px solid var(--dsw-alias-border-l3)', background: 'transparent', color: 'var(--dsw-alias-label-primary)', fontSize: 12.5, cursor: 'pointer' },
+                    }, '重试')))
+              : nativeUrl !== ''
+                ? h('iframe', {
+                  src: nativeUrl,
+                  title: `${title} — 原生页面`,
+                  'data-dsb-native-frame': '',
+                  style: { flex: '1 1 auto', width: '100%', minHeight: 0, border: 0, display: 'block', background: '#fff' },
+                  allow: 'clipboard-read; clipboard-write',
+                })
+                : h('div', { style: { padding: '60px 24px', textAlign: 'center', fontSize: 13, color: 'var(--dsw-alias-label-secondary,#888)' } },
+                    nativeBusy ? '正在打开远端原生页面…' : '正在准备远端原生页面…'),
+          )
+          : null,
+
         // Conversation + floating right-hand session card.
-        h('div', { style: { flex: '1 1 auto', minHeight: 0, position: 'relative', display: 'flex', overflow: 'hidden' } },
+        h('div', { style: { flex: '1 1 auto', minHeight: 0, position: 'relative', display: nativeView ? 'none' : 'flex', overflow: 'hidden' } },
           h('div', {
             ref: scrollRef,
             onScroll: (e) => {
@@ -4136,7 +4202,7 @@ window.__ModuleLoader__.load({
             : null,
         ),
 
-        composerCard,
+        nativeView ? null : composerCard,
       )
     }
 
