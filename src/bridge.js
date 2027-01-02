@@ -506,6 +506,7 @@ export class DeviceBridge {
         sealedAt: this.pendingCalls.size > 0 ? [...this.pendingCalls.keys()].slice(0, 3) : [],
       },
       provider: this.provider.snapshot(),
+      sessionTiming: this.lastSessionTiming ?? null,
     }
   }
 
@@ -1833,7 +1834,9 @@ export class DeviceBridge {
   }
 
   async sessionEvents(sessionId, maxMessages = 80) {
+    const t0 = Date.now()
     const snapshot = await this.ctx.sessionQuery.readSession(sessionId)
+    const t1 = Date.now()
     const messages = []
     for (const event of snapshot.events) {
       if (event.type !== 'user/message' && event.type !== 'assistant/message') continue
@@ -1855,16 +1858,25 @@ export class DeviceBridge {
       })
     }
     const sliced = messages.slice(-Math.max(1, Math.min(400, Number(maxMessages) || 80)))
+    const t2 = Date.now()
     const richItems = extractRichSessionItems(snapshot.events, Math.max(40, Number(maxMessages) * 3 || 240))
+    const t3 = Date.now()
     let state = null
     try {
       state = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(8000))
     } catch {
       /* a cold session can still be read */
     }
+    const t4 = Date.now()
+    const titleSnapshot = await this.ctx.sessionQuery.readTitle(sessionId)
+    const t5 = Date.now()
+    this.lastSessionTiming = {
+      at: Date.now(), sessionId,
+      read: t1 - t0, messages: t2 - t1, extract: t3 - t2, state: t4 - t3, title: t5 - t4, total: t5 - t0,
+    }
     return {
       sessionId,
-      title: (await this.ctx.sessionQuery.readTitle(sessionId))?.title ?? '未命名会话',
+      title: titleSnapshot?.title ?? '未命名会话',
       cwd: snapshot.session.cwd ?? '',
       messages: sliced,
       items: richItems,

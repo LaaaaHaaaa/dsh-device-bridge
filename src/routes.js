@@ -89,7 +89,9 @@ export function registerRoutes(ctx, bridge, logger = console) {
 
     route(async (req, res, path, url) => {
       if (req.method === 'GET' && path === 'status') {
-        await bridge.engramAvailable()
+        // Status must stay instant: never await the optional engram health probe here.
+        // It refreshes the cached flag in the background; status reads the last known value.
+        void bridge.engramAvailable().catch(() => {})
         return bridge.status()
       }
 

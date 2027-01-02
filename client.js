@@ -968,7 +968,12 @@ window.__ModuleLoader__.load({
           signal: controller.signal,
         })
       } catch (error) {
-        if (controller.signal.aborted) throw new Error('请求超时，请稍后重试')
+        if (controller.signal.aborted) {
+          const timeout = new Error('请求超时，请稍后重试')
+          timeout.code = 'client/timeout'
+          timeout.name = 'TimeoutError'
+          throw timeout
+        }
         throw error
       } finally {
         clearTimeout(timer)
@@ -1620,6 +1625,15 @@ window.__ModuleLoader__.load({
       const [status, setStatus] = useState(null)
       const [groups, setGroups] = useState([])
       const [error, setError] = useState('')
+      // Temporary one-line hint under the section title (auto-dismisses); separate
+      // from `error`, which is a persistent banner for hard failures.
+      const [hint, setHint] = useState('')
+      const hintTimerRef = useRef(null)
+      const flashHint = useCallback((text, ms = 5000) => {
+        if (hintTimerRef.current !== null) clearTimeout(hintTimerRef.current)
+        setHint(text)
+        hintTimerRef.current = setTimeout(() => { hintTimerRef.current = null; setHint('') }, ms)
+      }, [])
       const [query, setQuery] = useState('')
       const [showSearch, setShowSearch] = useState(false)
       const [collapsedDevices, setCollapsedDevices] = useState({})
@@ -1658,15 +1672,32 @@ window.__ModuleLoader__.load({
       // A poll must never stack on top of a slow one: every tick used to start
       // another full workspace read while the previous one was still waiting.
       const refreshingRef = useRef(false)
+      const lastStatusRef = useRef(null)
+      const statusFailuresRef = useRef(0)
+      const refreshRetryRef = useRef(null)
 
       const refreshStatus = useCallback(async () => {
         try {
           const data = await api('status')
+          lastStatusRef.current = data
+          statusFailuresRef.current = 0
+          if (refreshRetryRef.current !== null) {
+            clearTimeout(refreshRetryRef.current)
+            refreshRetryRef.current = null
+          }
           setStatus(data)
           setError('')
           return data
         } catch (failure) {
-          setError(String(failure?.message ?? failure))
+          statusFailuresRef.current += 1
+          const message = String(failure?.message ?? failure)
+          const transient = failure?.code === 'client/timeout' || failure?.name === 'TimeoutError' || message.includes('请求超时')
+          // A slow poll is not a broken sidebar: keep the last good snapshot and retry
+          // silently in the background. Only surface an error when nothing was ever loaded.
+          if (lastStatusRef.current === null && statusFailuresRef.current >= 2) setError(message)
+          if (!transient) {
+            if (lastStatusRef.current === null) setError(message)
+          }
           return null
         }
       }, [])
@@ -1725,6 +1756,13 @@ window.__ModuleLoader__.load({
         try {
           const snapshot = await refreshStatus()
           if (snapshot !== null) await refreshGroups(snapshot)
+          else if (refreshRetryRef.current === null) {
+            // The 10 s poll would wait too long after a transient timeout; retry sooner.
+            refreshRetryRef.current = setTimeout(() => {
+              refreshRetryRef.current = null
+              void refreshAll()
+            }, 3000)
+          }
         } finally {
           refreshingRef.current = false
         }
@@ -1820,6 +1858,8 @@ window.__ModuleLoader__.load({
 
       useEffect(() => () => {
         if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current)
+        if (refreshRetryRef.current !== null) { clearTimeout(refreshRetryRef.current); refreshRetryRef.current = null }
+        if (hintTimerRef.current !== null) { clearTimeout(hintTimerRef.current); hintTimerRef.current = null }
       }, [])
 
       const showNotice = useCallback((text, action) => {
@@ -1952,7 +1992,7 @@ window.__ModuleLoader__.load({
           bridgeUi.select({ peer: group.peer, workspaceId: workspace.id, id: created.sessionId })
           pluginCtx?.layout?.selectPanel?.('device-bridge')
         } catch (failure) {
-          setError(String(failure?.message ?? failure))
+          flashHint(`${t('newSession')}：${String(failure?.message ?? failure)}`)
         }
       }
 
@@ -2732,6 +2772,14 @@ window.__ModuleLoader__.load({
           autoFocus: true,
         })) : null,
         error === '' ? null : h('div', { style: { ...S.error, margin: '4px 6px 8px', fontSize: 11 } }, error),
+        hint === '' ? null : h('div', {
+          role: 'status',
+          style: {
+            margin: '0 6px 6px', padding: '4px 8px', fontSize: 11.5, lineHeight: '16px',
+            borderRadius: 6, color: 'var(--dsw-alias-label-secondary, #5b6573)',
+            background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08))',
+          },
+        }, hint),
         groups.length === 0
           ? h('div', { style: { padding: '14px 10px', color: 'var(--dsw-alias-label-secondary, #5b6573)', fontSize: 12 } }, error === '' ? t('loadingWorkspaces') : '')
           : groupMode === 'flat'
