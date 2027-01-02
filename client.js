@@ -1541,7 +1541,9 @@ window.__ModuleLoader__.load({
 .dsb-children[data-open="true"]{grid-template-rows:1fr;opacity:1}
 .dsb-children-inner{min-height:0;overflow:hidden;display:flex;flex-direction:column;gap:1px;margin-left:18px;padding-left:8px;border-left:1px solid var(--dsw-alias-border-l1,#d8dee6)}
 .dsb-session{padding:0 6px}
-.dsb-session[data-selected="true"]{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2,#eef1f5))}
+/* Only the row wrapper paints the selected/hover fill (native Rows.module.css applies the
+   token once to .sessionRow). Painting it on the inner button as well double-mixed the
+   translucent hover token, so a selected row rendered darker than an ordinary hover. */
 .dsb-dot{width:6px;height:6px;border-radius:999px;flex:0 0 auto;background:var(--dsw-alias-state-idle-primary,#8b949e)}
 .dsb-session[data-running="true"] .dsb-dot{background:var(--dsw-alias-state-success-primary,#22c55e)}
 .dsb-dot[data-dot="done"]{background:var(--dsw-alias-state-success-primary,#22c55e)}
@@ -1997,12 +1999,29 @@ window.__ModuleLoader__.load({
       }
 
       const openSession = (group, workspace, session) => {
+        // Remote pick: claim the highlight for that remote row (it is not a
+        // `local:` key, so remoteFocusKey wins over currentSessionId).
         setSelectedKey(`${group.peer}:${session.id}`)
         const isLocalSession = group.peer === 'local'
           || (status?.device?.id !== undefined && group.device?.id === status.device.id)
         if (isLocalSession) {
+          // Local pick: hand the highlight to the main view's retained id. If the
+          // open is ignored (e.g. the session is not openable) fall back to the
+          // explicit pick so the click still shows where the user went.
           bridgeUi.closeRemoteSession()
-          pluginCtx?.uiWorkspace?.openSession?.(session.id)
+          const open = pluginCtx?.uiWorkspace?.openSession
+          let opened = true
+          try {
+            const result = open?.(session.id)
+            if (result !== undefined && result !== null && typeof result.then === 'function') {
+              result.then((value) => { if (value === false) setSelectedKey(`local:${session.id}`) }, () => setSelectedKey(`local:${session.id}`))
+            } else if (result === false) opened = false
+          } catch { opened = false }
+          // Arm the clicked local id as the fallback highlight and drop any remote
+          // focus. It only matters until the native store echoes the retained id
+          // (localFocusKey prefers currentSessionId once it is non-empty, so at
+          // most one row is ever lit).
+          setSelectedKey(opened ? `local:${session.id}` : `local:${session.id}`)
           return
         }
         const peerId = group.peer
@@ -2366,9 +2385,21 @@ window.__ModuleLoader__.load({
         onKeyDown: (event) => event.stopPropagation(),
       }, icon ?? h(MoreGlyph))
 
+      // Exactly one row owns the highlight (native `currentId` is a single id):
+      //   · an explicitly opened REMOTE session (selectedKey not local:) wins;
+      //   · otherwise the local session the native main view currently retains;
+      //   · with no retained local session yet, the explicit pick is the fallback.
+      // A stale `selectedKey = local:<old>` must never stay lit beside the row
+      // the main view actually shows — that is what put two bars on screen.
+      const remoteFocusKey = selectedKey !== '' && !selectedKey.startsWith('local:') ? selectedKey : ''
+      const localFocusKey = currentSessionId !== ''
+        ? `local:${currentSessionId}`
+        : (selectedKey.startsWith('local:') ? selectedKey : '')
       const renderSessionRow = (group, workspace, session, keyPrefix, opened) => {
         const sessionKey = `${group.peer}:${session.id}`
-        const selected = selectedKey === sessionKey || (group.peer === 'local' && currentSessionId === session.id)
+        const selected = remoteFocusKey !== ''
+          ? (group.peer !== 'local' && remoteFocusKey === sessionKey)
+          : (group.peer === 'local' && localFocusKey === sessionKey)
         const title = session.title === '' ? t('untitledSession') : session.title
         const facts = session
         const statusInfo = session.statusInfo ?? { state: 'idle', tag: null, dot: 'idle' }
@@ -2460,10 +2491,11 @@ window.__ModuleLoader__.load({
         let hidden = 0
         if (!showAll) {
           let limit = Math.min(previewCount, sessions.length)
-          const selectedSessionId = selectedKey.startsWith(`${group.peer}:`) ? selectedKey.slice(group.peer.length + 1) : ''
+          const focusKey = group.peer === 'local' ? localFocusKey : remoteFocusKey
+          const selectedSessionId = focusKey.startsWith(`${group.peer}:`) ? focusKey.slice(group.peer.length + 1) : ''
           for (let index = 0; index < sessions.length; index += 1) {
             const session = sessions[index]
-            if (session.id === selectedSessionId || session.id === currentSessionId) limit = Math.max(limit, index + 1)
+            if (session.id === selectedSessionId) limit = Math.max(limit, index + 1)
             else if (index < SIDEBAR_PREVIEW_MAX && (session.running || session.statusInfo?.state === 'ongoing' || session.statusInfo?.state === 'warning')) limit = Math.max(limit, index + 1)
           }
           listed = sessions.slice(0, limit)
@@ -2546,7 +2578,8 @@ window.__ModuleLoader__.load({
         const searching = normalizedQuery !== ''
         const searchOpens = searching && workspace.sessions.length > 0
         const opened = options.opened ?? (openWorkspaces[key] === undefined ? (options.defaultOpen === true || searchOpens) : openWorkspaces[key] === true)
-        const hasCurrent = currentSessionId !== '' && workspace.sessions.some((session) => session.id === currentSessionId)
+        const focusKey = group.peer === 'local' ? localFocusKey : remoteFocusKey
+        const hasCurrent = focusKey !== '' && workspace.sessions.some((session) => `${group.peer}:${session.id}` === focusKey)
         const isPinnedWs = pinnedWorkspaces.has(key)
         const toggle = () => setOpenWorkspaces((current) => ({ ...current, [key]: !opened }))
         const out = [
@@ -3312,6 +3345,448 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * Remote composer: the native conversation input bar rebuilt for a peer
+     * session. It borrows the host's own visual grammar — a 28px pill card,
+     * the round 「+」 affordance, muted model / permission chips that open a
+     * menu card, and the blue primary circle which turns into a stop square
+     * while the remote turn is running. All state changes go through the
+     * bridge API (local host or encrypted peer RPC) so it behaves the same
+     * against GoodLuck as it does against this computer.
+     */
+    function RemoteComposer(props) {
+      const {
+        session, target, running, queue, sending, draft, setDraft, send,
+        modelDisplayName, modelDirectory, currentModelId, currentProviderId, currentEffortId, currentEffortName, efforts,
+        permissionOptions, currentPermission, permissionDisplayName, permissionRisk, permissionFromCatalog,
+        onError, reload,
+      } = props
+      const [menu, setMenu] = useState(null) // null | 'model' | 'permission' | 'plan'
+      const [modelQuery, setModelQuery] = useState('')
+      const [busy, setBusy] = useState('')
+      const [pendingPermission, setPendingPermission] = useState(null) // risk-gate candidate
+      const [confirmation, setConfirmation] = useState({ acknowledged: false })
+      const [stopping, setStopping] = useState(false)
+      const rootRef = useRef(null)
+      const textareaRef = useRef(null)
+
+      useEffect(() => {
+        if (menu === null) return undefined
+        const onKey = (e) => { if (e.key === 'Escape') { setMenu(null); setPendingPermission(null) } }
+        document.addEventListener('keydown', onKey)
+        return () => document.removeEventListener('keydown', onKey)
+      }, [menu])
+
+      useEffect(() => {
+        if (!running) setStopping(false)
+      }, [running])
+
+      // The draft textarea grows with its content like a native composer.
+      useEffect(() => {
+        const el = textareaRef.current
+        if (el === null) return
+        el.style.height = 'auto'
+        el.style.height = `${Math.min(200, Math.max(36, el.scrollHeight))}px`
+      }, [draft])
+
+      const chat = async (endpoint, body, timeoutMs = 30_000) => api(endpoint, { peer: target.peer, sessionId: target.id, ...body }, timeoutMs)
+
+      const chooseModel = async (provider, model, reasoningEffort) => {
+        if (busy !== '') return
+        setBusy('model')
+        try {
+          const result = await chat('session/model', { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) })
+          if (result?.ok === false) throw new Error(result.error ?? '模型切换失败')
+          setMenu(null)
+          await reload()
+        } catch (failure) {
+          onError(String(failure?.message ?? failure))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const chooseEffort = async (effort) => {
+        if (busy !== '' || currentProviderId === '' || currentModelId === '') { setMenu(null); return }
+        await chooseModel(currentProviderId, currentModelId, effort === '__default__' ? undefined : effort)
+      }
+
+      const applyPermission = async (value) => {
+        if (busy !== '') return
+        setBusy('permission')
+        try {
+          const result = await chat('session/permission', { preset: value })
+          if (result?.ok === false) throw new Error(result.error ?? '权限预设切换失败')
+          setMenu(null)
+          setPendingPermission(null)
+          await reload()
+        } catch (failure) {
+          onError(String(failure?.message ?? failure))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const requestPermission = (value) => {
+        if (value === currentPermission) { setMenu(null); return }
+        if (permissionRisk(value)) { setPendingPermission(value); setConfirmation({ acknowledged: false }); return }
+        void applyPermission(value)
+      }
+
+      const stop = async () => {
+        if (stopping) return
+        setStopping(true)
+        try {
+          const result = await chat('session/stop', {}, 20_000)
+          if (result?.ok === false) throw new Error(result.error ?? '停止失败')
+          await reload()
+        } catch (failure) {
+          onError(String(failure?.message ?? failure))
+          setStopping(false)
+        }
+      }
+
+      // Native composer primary slot: while the turn runs it is the stop button
+      // (regardless of the draft; Enter still queues the typed message). When
+      // idle it is the send arrow, disabled while there is nothing to send.
+      const isStop = running || stopping
+      const sendDisabled = isStop ? stopping : (draft.trim() === '' || sending)
+      const sendOrStop = () => {
+        if (isStop) { void stop(); return }
+        if (draft.trim() !== '') void send()
+      }
+      const accent = 'var(--dsw-alias-state-business-primary, #2f6fed)'
+      const captionColor = 'var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary))'
+      const secondary = 'var(--dsw-alias-label-secondary)'
+
+      // Native composer chip chrome (ModelSelect.module.css .trigger / PermissionSelect .trigger)
+      const chipStyle = (active) => ({
+        display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: 360, height: 28,
+        padding: '0 4px 0 8px', border: 'none', borderRadius: 'var(--dsw-radius-sm, 8px)', outline: 'none',
+        background: active ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
+        color: secondary, fontSize: 13, lineHeight: '20px', fontWeight: 400,
+        cursor: busy !== '' ? 'progress' : 'pointer', flex: '0 1 auto',
+      })
+      const menuRowStyle = (active) => ({
+        display: 'flex', alignItems: 'center', gap: 8, width: '100%', minHeight: 34, padding: '5px 7px',
+        border: 'none', borderRadius: 8, background: active ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
+        color: 'var(--dsw-alias-label-primary)', font: 'inherit', fontSize: 13, lineHeight: '20px', textAlign: 'left', cursor: 'pointer',
+        boxSizing: 'border-box',
+      })
+
+      const renderMenuCard = (title, children, width = 300) => h('div', {
+        role: 'menu',
+        'aria-label': title,
+        'data-dsb-composer-menu': title,
+        style: {
+          position: 'absolute', bottom: 0, ...(menu === 'permission' ? { left: 0 } : { right: 0 }),
+          boxSizing: 'border-box', width: `min(${width}px, calc(100vw - 24px))`, maxWidth: 'calc(100vw - 24px)',
+          maxHeight: 'min(380px, 60vh)', overflowY: 'auto', overflowX: 'hidden', padding: 4,
+          borderRadius: 'var(--dsw-radius-lg, 16px)', border: '0.5px solid var(--dsw-alias-border-l2)',
+          background: 'var(--dsw-alias-bg-layer-1, #fff)', boxShadow: 'var(--dsw-elevation-prominent)',
+          color: 'var(--dsw-alias-label-primary)', scrollbarWidth: 'thin',
+        },
+      },
+        h('div', { role: 'presentation', style: { padding: '6px 7px 4px', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' } }, title),
+        children,
+      )
+
+      const icon = (name, fallback, size = 14) => {
+        const component = uiPrimitives?.[name]
+        return component === undefined ? h('span', { style: { fontSize: 11, lineHeight: '16px' } }, fallback) : h(component, { size })
+      }
+
+      // ── Model pane: list providers + models; a second level lists efforts ──
+      const renderModelMenu = () => {
+        if (menu === 'model') {
+          const allGroups = modelDirectory.filter((g) => Array.isArray(g.models) && g.models.length > 0)
+          const groups = modelQuery.trim() === ''
+            ? allGroups
+            : allGroups
+              .map((g) => ({ ...g, models: g.models.filter((m) => `${m.name} ${m.id} ${g.name}`.toLowerCase().includes(modelQuery.trim().toLowerCase())) }))
+              .filter((g) => g.models.length > 0)
+          if (allGroups.length === 0) {
+            return renderMenuCard('模型', h('div', { style: { padding: '8px 7px', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' } }, '暂无可用模型'),
+              h('div', { style: { padding: '2px 7px 6px' } }, h('button', {
+                type: 'button', onClick: () => void reload(),
+                style: { border: 'none', background: 'transparent', color: accent, fontSize: 12, cursor: 'pointer', padding: 0 },
+              }, '重新加载')))
+          }
+          const children = []
+          if (efforts.length > 0) {
+            children.push(h('button', {
+              key: 'effort-drill', type: 'button', role: 'menuitem', 'aria-haspopup': 'menu',
+              onMouseDown: (e) => e.preventDefault(), onClick: () => setMenu('effort'), style: menuRowStyle(false),
+            },
+              h('span', { style: { display: 'inline-flex', width: 16, flex: 'none', justifyContent: 'center', color: secondary } }, icon('IconDataOutlineRegular', '◉', 14)),
+              h('span', { style: { flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column' } },
+                h('span', null, '推理等级'),
+                h('span', { style: { fontSize: 11.5, lineHeight: '16px', color: 'var(--dsw-alias-label-tertiary)' } }, currentEffortName !== '' ? currentEffortName : 'Default')),
+              h('span', { style: { display: 'inline-flex', flex: 'none', color: captionColor } }, icon('IconChevronRightOutlineRegular', '›', 12))))
+            children.push(h('div', { key: 'model-sep', role: 'presentation', style: { height: '0.5px', background: 'var(--dsw-alias-border-l2)', margin: '3px 4px' } }))
+          }
+          if (allGroups.length > 4) {
+            children.push(h('div', { key: 'model-search', style: { display: 'flex', alignItems: 'center', gap: 6, padding: '4px 7px', borderBottom: '0.5px solid var(--dsw-alias-border-l2)', marginBottom: 2 } },
+              h('input', {
+                type: 'text', value: modelQuery, placeholder: '搜索模型…', autoFocus: true,
+                onChange: (e) => setModelQuery(e.target.value),
+                style: { flex: '1 1 auto', minWidth: 0, border: 'none', outline: 'none', background: 'transparent', color: 'var(--dsw-alias-label-primary)', fontSize: 12, lineHeight: '20px', font: 'inherit' },
+              })))
+          }
+          if (modelQuery.trim() !== '' && groups.length === 0) {
+            children.push(h('div', { key: 'model-empty', role: 'presentation', style: { padding: '8px 7px', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' } }, '没有匹配的模型。'))
+          }
+          for (const group of groups) {
+            children.push(h('div', {
+              key: `g:${group.id}`, role: 'presentation',
+              style: { padding: '6px 7px 2px', fontSize: 11.5, lineHeight: '16px', color: 'var(--dsw-alias-label-tertiary)', fontWeight: 500 },
+            }, group.id === 'deepseek-account' ? 'DeepSeek 账号' : group.name))
+            for (const model of group.models) {
+              const isCurrent = model.id === currentModelId && (currentProviderId === '' || group.id === currentProviderId)
+              children.push(h('button', {
+                key: `m:${group.id}:${model.id}`, type: 'button', role: 'menuitemradio', 'aria-checked': isCurrent,
+                onMouseDown: (e) => e.preventDefault(),
+                onClick: () => { void chooseModel(group.id, model.id, model.id === currentModelId ? (currentEffortId || undefined) : undefined) },
+                style: menuRowStyle(false),
+              },
+                h('span', { style: { display: 'inline-flex', width: 16, flex: 'none', justifyContent: 'center', color: accent } }, isCurrent ? icon('IconCheckOutlineRegular', '✓', 14) : null),
+                h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, model.name),
+                model.badge && typeof model.badge.text === 'string'
+                  ? h('span', { style: { flex: 'none', fontSize: 10.5, color: 'var(--dsw-alias-label-tertiary)' } }, model.badge.text)
+                  : null,
+              ))
+            }
+          }
+          return renderMenuCard('选择模型', children)
+        }
+        if (menu === 'effort') {
+          const children = [
+            h('button', {
+              key: 'e:default', type: 'button', role: 'menuitemradio', 'aria-checked': currentEffortId === '' || currentEffortId === '__default__',
+              onMouseDown: (e) => e.preventDefault(), onClick: () => void chooseEffort('__default__'), style: menuRowStyle(false),
+            }, h('span', { style: { display: 'inline-flex', width: 16, justifyContent: 'center', color: accent } }, (currentEffortId === '' ? icon('IconCheckOutlineRegular', '✓', 14) : null)),
+              h('span', { style: { flex: '1 1 auto' } }, 'Default')),
+            ...efforts.map((effort) => h('button', {
+              key: `e:${effort.id}`, type: 'button', role: 'menuitemradio', 'aria-checked': effort.id === currentEffortId,
+              onMouseDown: (e) => e.preventDefault(), onClick: () => void chooseEffort(effort.id), style: menuRowStyle(false),
+            }, h('span', { style: { display: 'inline-flex', width: 16, justifyContent: 'center', color: accent } }, effort.id === currentEffortId ? icon('IconCheckOutlineRegular', '✓', 14) : null),
+              h('span', { style: { flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column' } },
+                h('span', null, effort.name),
+                typeof effort.description === 'string' && effort.description !== ''
+                  ? h('span', { style: { fontSize: 11.5, lineHeight: '16px', color: 'var(--dsw-alias-label-tertiary)', whiteSpace: 'normal' } }, effort.description)
+                  : null))),
+          ]
+          return renderMenuCard('推理等级', children, 280)
+        }
+        return null
+      }
+
+      // ── Permission pane: catalog options; risky presets open a confirm gate ──
+      const renderPermissionMenu = () => {
+        if (menu !== 'permission') return null
+        if (pendingPermission !== null) {
+          const isAuto = pendingPermission === 'auto'
+          const title = isAuto ? '确认启用自动审查（实验）？' : '确认启用完全权限？'
+          const description = isAuto
+            ? '自动审查不使用沙箱。每次原生工具调用和 PTC 内层调用前，都会由与当前 agent 相同的模型进行审查；审查拒绝的调用由你批准或拒绝。此功能仍属实验性，可能误放行或误拒绝，并会消耗额外 token。'
+            : '启用完全权限后，智能体将减少确认步骤，并且可以直接执行更多操作，包括敏感操作、文件修改或外部命令。仅建议在你信任当前任务时使用。'
+          return renderMenuCard(title, h('div', { role: 'document', style: { padding: '2px 7px 8px', display: 'flex', flexDirection: 'column', gap: 10 } },
+            h('div', { style: { fontSize: 12.5, lineHeight: '19px', color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'normal' } }, description),
+            h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, lineHeight: '18px', cursor: 'pointer' } },
+              h('input', { type: 'checkbox', checked: confirmation.acknowledged, onChange: (e) => setConfirmation({ acknowledged: e.target.checked }) }),
+              h('span', null, '我已了解这些风险，并愿意继续')),
+            h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } },
+              h('button', { type: 'button', onClick: () => setPendingPermission(null), style: { height: 30, padding: '0 12px', borderRadius: 8, border: '0.5px solid var(--dsw-alias-border-l3)', background: 'transparent', color: 'var(--dsw-alias-label-primary)', fontSize: 12.5, cursor: 'pointer' } }, '取消'),
+              h('button', {
+                type: 'button', disabled: !confirmation.acknowledged || busy !== '',
+                onClick: () => void applyPermission(pendingPermission),
+                style: { height: 30, padding: '0 12px', borderRadius: 8, border: 'none', background: accent, color: 'var(--dsw-alias-label-on-color, #fff)', fontSize: 12.5, cursor: confirmation.acknowledged ? 'pointer' : 'default', opacity: confirmation.acknowledged ? 1 : 0.45 },
+              }, busy !== '' ? '切换中…' : (isAuto ? '启用自动审查' : '启用完全权限')),
+            )), 320)
+        }
+        const options = permissionOptions.length > 0
+          ? permissionOptions
+          : [{ value: currentPermission || 'workspace-write', name: currentPermission || '工作区内修改' }]
+        const glyphOf = (value) => {
+          if (value === 'read-only') return 'PermissionIconReadOnlyRegular'
+          if (value === 'workspace-write') return 'PermissionIconWorkspaceWriteRegular'
+          if (value === 'danger-full-access') return 'PermissionIconFullAccessRegular'
+          if (value === 'auto') return 'PermissionIconAutoReviewRegular'
+          return undefined
+        }
+        return renderMenuCard('访问模式', options.map((option) => {
+          const active = option.value === currentPermission
+          const glyph = glyphOf(option.value)
+          return h('button', {
+            key: `p:${option.value}`, type: 'button', role: 'menuitemradio', 'aria-checked': active, disabled: busy !== '',
+            onMouseDown: (e) => e.preventDefault(), onClick: () => requestPermission(option.value),
+            style: { ...menuRowStyle(false), alignItems: 'flex-start', opacity: busy !== '' ? 0.6 : 1 },
+          },
+            h('span', { style: { display: 'inline-flex', width: 16, height: 20, flex: 'none', alignItems: 'center', justifyContent: 'center', color: active ? accent : secondary } },
+              glyph !== undefined && uiPrimitives?.[glyph] !== undefined ? h(uiPrimitives[glyph], { size: 16 }) : null),
+            h('span', { style: { flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 } },
+              h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: active ? 500 : 400 } },
+                h('span', null, permissionLabelOf(option)),
+                option.value === 'auto' ? h('span', { style: { fontSize: 10, lineHeight: '14px', fontWeight: 500, letterSpacing: '.2px', color: 'var(--dsw-alias-label-tertiary)' } }, 'EXP') : null),
+              permissionDescriptionOf(option) !== ''
+                ? h('span', { style: { fontSize: 11.5, lineHeight: '16px', color: 'var(--dsw-alias-label-tertiary)', whiteSpace: 'normal' } }, permissionDescriptionOf(option))
+                : null),
+            h('span', { style: { display: 'inline-flex', width: 16, height: 20, flex: 'none', alignItems: 'center', justifyContent: 'center', color: accent } }, active ? icon('IconCheckOutlineRegular', '✓', 14) : null))
+        }), 320)
+      }
+
+      // Trigger glyph for the current permission preset (same artwork the desktop chip uses).
+      const permissionGlyphName = (value) => {
+        if (value === 'read-only') return 'PermissionIconReadOnlyRegular'
+        if (value === 'workspace-write') return 'PermissionIconWorkspaceWriteRegular'
+        if (value === 'danger-full-access') return 'PermissionIconFullAccessRegular'
+        if (value === 'auto') return 'PermissionIconAutoReviewRegular'
+        return undefined
+      }
+      const permissionPermissionGlyph = (value) => {
+        const name = permissionGlyphName(value)
+        if (name === undefined || uiPrimitives?.[name] === undefined) return null
+        return h('span', { style: { display: 'inline-flex', flex: 'none', alignItems: 'center', justifyContent: 'center', width: 16, height: 16 }, 'aria-hidden': true }, h(uiPrimitives[name], { size: 16 }))
+      }
+      const showModelChip = modelDisplayName !== ''
+      const showPermissionChip = permissionDisplayName !== '' && permissionOptions.length > 0
+      const menuOpen = menu === 'model' || menu === 'effort' || menu === 'permission'
+
+      return h('div', { ref: rootRef, style: { flex: '0 0 auto', padding: '0 8px 8px', position: 'relative' } },
+        h('div', { style: { maxWidth: 'calc(var(--dsh-chat-content-width, 760px) + 32px)', margin: '0 auto', position: 'relative' } },
+          queue.length > 0
+            ? h('div', {
+              style: {
+                display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, padding: '4px 10px',
+                borderRadius: 10, background: 'var(--dsw-alias-interactive-bg-hover)',
+                fontSize: 12, color: secondary,
+              },
+            }, `${queue.length} 条排队消息`)
+            : null,
+          h('div', {
+            'data-composer-card': '',
+            style: {
+              boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 12, width: '100%',
+              paddingTop: 8, position: 'relative',
+              borderRadius: 'var(--dsw-radius-panel, 28px)',
+              background: 'var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-1, #fff))',
+              boxShadow: 'var(--dsw-elevation-soft, 0 2px 12px rgba(0,0,0,.05))',
+              fontSize: 'var(--dsh-content-font-size, 14px)', lineHeight: 'calc(24px + var(--dsh-content-font-delta, 0px))',
+            },
+          },
+            // Menus are anchored to the card's top-left bottom edge: model sits above its chip,
+            // permission sits above the card's left side. Both render inside the overlay.
+            menuOpen
+              ? h('div', {
+                style: { position: 'absolute', bottom: '100%', left: menu === 'permission' ? 44 : 'auto', right: menu === 'permission' ? 'auto' : 40, zIndex: 5, width: 0 },
+              }, renderModelMenu(), renderPermissionMenu())
+              : null,
+            h('textarea', {
+              ref: textareaRef,
+              value: draft,
+              onChange: (e) => setDraft(e.target.value),
+              onKeyDown: (e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
+                  e.preventDefault()
+                  if (draft.trim() !== '') void send()
+                }
+              },
+              placeholder: `给 ${target.peerName} 上的这个会话发消息…`,
+              rows: 1,
+              style: {
+                width: '100%', boxSizing: 'border-box', border: 'none', outline: 'none', resize: 'none', background: 'transparent',
+                color: 'var(--dsw-alias-label-primary)', caretColor: accent,
+                font: 'inherit', lineHeight: 'inherit', minHeight: 36, maxHeight: 200, padding: '4px 8px 0 14px',
+                opacity: running && busy !== '' ? 0.7 : 1,
+              },
+            }),
+            h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '4px 8px 8px', minWidth: 0 } },
+              // left tools: 「+」 chip and the permission mode chip
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, flexWrap: 'wrap' } },
+                h('button', {
+                  type: 'button', 'aria-label': '添加', title: '添加',
+                  style: {
+                    display: 'grid', placeItems: 'center', flex: 'none', width: 28, height: 28, border: 'none', borderRadius: 999,
+                    background: 'transparent', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer',
+                  },
+                  onMouseEnter: (e) => { e.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)' },
+                  onMouseLeave: (e) => { e.currentTarget.style.background = 'transparent' },
+                }, icon('IconPlusOutlineMedium', '+', 14)),
+                showPermissionChip
+                  ? h('button', {
+                    type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': menu === 'permission',
+                    'aria-label': `访问模式，当前：${permissionDisplayName}`,
+                    title: `访问模式，当前：${permissionDisplayName}`,
+                    'data-dsb-permission-chip': '',
+                    disabled: busy !== '',
+                    onClick: () => { setPendingPermission(null); setMenu(menu === 'permission' ? null : 'permission') },
+                    style: { ...chipStyle(menu === 'permission'), padding: '0 4px 0 8px', maxWidth: 'min(240px, 42vw)' },
+                  },
+                    permissionPermissionGlyph(currentPermission),
+                    h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, permissionDisplayName),
+                    h('span', { style: { display: 'inline-flex', flex: 'none', color: captionColor, transition: 'transform 120ms ease', transform: menu === 'permission' ? 'rotate(180deg)' : 'none' } }, icon('IconChevronDownOutlineRegular', '▾', 12)),
+                  )
+                  : null,
+              ),
+              // right controls: model chip + reasoning level + primary send/stop
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, marginLeft: 'auto', flex: '0 1 auto' } },
+                showModelChip
+                  ? h('button', {
+                    type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': menu === 'model' || menu === 'effort',
+                    'aria-label': currentEffortName !== '' ? `选择模型，当前 ${modelDisplayName}，推理等级 ${currentEffortName}` : `选择模型，当前 ${modelDisplayName}`,
+                    title: currentEffortName !== '' ? `${modelDisplayName} · ${currentEffortName}` : modelDisplayName,
+                    'data-dsb-model-chip': '',
+                    disabled: busy !== '',
+                    onClick: () => {
+                      if (menu === 'model' || menu === 'effort') { setMenu(null); return }
+                      setModelQuery('')
+                      setMenu('model')
+                    },
+                    style: { ...chipStyle(menu === 'model' || menu === 'effort'), padding: '0 4px 0 8px' },
+                  },
+                    h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 0 } }, modelDisplayName),
+                    currentEffortName !== ''
+                      ? h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: captionColor, flexShrink: 1000 } }, currentEffortName)
+                      : null,
+                    busy === 'model'
+                      ? h('span', { style: { display: 'inline-flex', flex: 'none', marginLeft: 2 }, className: 'dsb-spin' }, icon('IconDataOutlineRegular', '…', 12))
+                      : h('span', { style: { display: 'inline-flex', flex: 'none', color: captionColor, transition: 'transform 120ms ease', transform: menu === 'model' || menu === 'effort' ? 'rotate(180deg)' : 'none' } }, icon('IconChevronDownOutlineRegular', '▾', 12)),
+                  )
+                  : null,
+                h('button', {
+                  type: 'button',
+                  disabled: sendDisabled,
+                  onClick: sendOrStop,
+                  'aria-label': isStop ? '停止' : '发送',
+                  title: isStop ? '停止' : '发送',
+                  'data-dsb-send-button': isStop ? 'stop' : 'send',
+                  style: {
+                    display: 'grid', placeItems: 'center', flex: 'none', width: 32, height: 32, border: 'none', borderRadius: 999,
+                    background: 'var(--dsw-alias-button-info-fill)', color: 'var(--dsw-alias-label-on-color)',
+                    cursor: sendDisabled ? 'default' : 'pointer',
+                    opacity: sendDisabled ? 0.4 : (stopping ? 0.6 : 1), transition: 'background-color 100ms ease',
+                  },
+                  onMouseEnter: (e) => { if (!sendDisabled) e.currentTarget.style.background = 'var(--dsw-alias-button-info-hover)' },
+                  onMouseLeave: (e) => { e.currentTarget.style.background = 'var(--dsw-alias-button-info-fill)' },
+                }, isStop
+                  ? h('span', { style: { display: 'inline-flex', transform: 'scale(1.5)' } }, uiPrimitives?.IconStopFillMedium !== undefined ? h(uiPrimitives.IconStopFillMedium, { size: 16 }) : '■')
+                  : h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, 'aria-hidden': 'true' },
+                    h('path', { d: 'M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z', fill: 'currentColor' }))),
+              ),
+            ),
+          ),
+        ),
+        // click-away backdrop for the two dropdown menus (rendered above the card, below the menu)
+        menuOpen
+          ? h('div', {
+            'aria-hidden': true,
+            onClick: () => { setMenu(null); setPendingPermission(null) },
+            style: { position: 'fixed', inset: 0, zIndex: 4, background: 'transparent' },
+          })
+          : null,
+      )
+    }
+
     // Last snapshot per remote session, kept for the lifetime of the page: switching
     // back (or reopening) renders the cached conversation immediately, then refreshes
     // in the background. Wiped on reload — the cache is memory only.
@@ -3485,88 +3960,66 @@ window.__ModuleLoader__.load({
         turnElements.push(h('div', { key: g.key, style: { display: 'flex', flexDirection: 'column', gap: 4 } }, children))
       }
 
-      const composerCard = (() => {
-        const modelLabel = String(session?.model ?? '')
-        return h('div', { style: { flex: '0 0 auto', padding: '0 8px 8px' } },
-          h('div', { style: { maxWidth: 'calc(var(--dsh-chat-content-width, 760px) + 32px)', margin: '0 auto' } },
-            queue.length > 0
-              ? h('div', {
-                style: {
-                  display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, padding: '4px 10px',
-                  borderRadius: 10, background: 'var(--dsw-alias-interactive-bg-hover)',
-                  fontSize: 12, color: 'var(--dsw-alias-label-secondary)',
-                },
-              }, `${queue.length} 条排队消息`)
-              : null,
-            h('div', {
-              'data-composer-card': '',
-              style: {
-                boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 12, width: '100%',
-                paddingTop: 8,
-                borderRadius: 'var(--dsw-radius-panel, 28px)',
-                background: 'var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-1, #fff))',
-                boxShadow: 'var(--dsw-elevation-soft, 0 2px 12px rgba(0,0,0,.05))',
-                fontSize: 'var(--dsh-content-font-size, 14px)', lineHeight: 'calc(24px + var(--dsh-content-font-delta, 0px))',
-              },
-            },
-              h('textarea', {
-                value: draft,
-                onChange: (e) => setDraft(e.target.value),
-                onKeyDown: (e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
-                    e.preventDefault()
-                    void send()
-                  }
-                },
-                placeholder: `给 ${target.peerName} 上的这个会话发消息…`,
-                rows: 1,
-                style: {
-                  width: '100%', boxSizing: 'border-box', border: 'none', outline: 'none', resize: 'none', background: 'transparent',
-                  color: 'var(--dsw-alias-label-primary)', caretColor: 'var(--dsw-alias-state-business-primary)',
-                  font: 'inherit', lineHeight: 'inherit', minHeight: 36, padding: '4px 8px 0 14px',
-                },
-              }),
-              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '4px 8px 8px', minWidth: 0 } },
-                // left tools: native round 「+」 button
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 } },
-                  h('button', {
-                    type: 'button', disabled: true, 'aria-label': '添加',
-                    style: {
-                      display: 'grid', placeItems: 'center', flex: 'none', width: 32, height: 32, border: 'none', borderRadius: 999,
-                      background: 'var(--dsw-specific-selector)', color: 'var(--dsw-alias-label-primary)', opacity: 0.5, cursor: 'default',
-                    },
-                  }, uiPrimitives?.IconPlusOutlineMedium !== undefined ? h(uiPrimitives.IconPlusOutlineMedium, { size: 14 }) : '+'),
-                ),
-                // right controls: model chip + primary blue send button
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, marginLeft: 'auto' } },
-                  modelLabel !== ''
-                    ? h('span', {
-                      style: {
-                        display: 'inline-flex', alignItems: 'center', gap: 4, maxWidth: 260, height: 28, padding: '0 8px',
-                        borderRadius: 'var(--dsw-radius-sm, 8px)', color: 'var(--dsw-alias-label-secondary)',
-                        fontSize: 13, lineHeight: '20px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-                      },
-                    }, modelLabel)
-                    : null,
-                  h('button', {
-                    type: 'button',
-                    disabled: sending || draft.trim() === '',
-                    onClick: () => void send(),
-                    'aria-label': '发送',
-                    style: {
-                      display: 'grid', placeItems: 'center', flex: 'none', width: 32, height: 32, border: 'none', borderRadius: 999,
-                      background: 'var(--dsw-alias-button-info-fill)', color: 'var(--dsw-alias-label-on-color)',
-                      cursor: (sending || draft.trim() === '') ? 'default' : 'pointer',
-                      opacity: (sending || draft.trim() === '') ? 0.4 : 1, transition: 'background-color 100ms ease',
-                    },
-                  }, h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, 'aria-hidden': 'true' },
-                    h('path', { d: 'M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z', fill: 'currentColor' }))),
-                ),
-              ),
-            ),
-          ),
-        )
+      // ---- Composer: native card + model chip + permission chip + send/stop ----
+      // State for the two dropdown menus and an in-flight action. One shared
+      // menu surface sits inside the overlay so it is never clipped by the
+      // conversation scroller; a backdrop click closes whichever menu is open.
+      const markdownModel = session?.modelSelection ?? null
+      const modelDirectory = Array.isArray(session?.modelGroups) ? session.modelGroups : []
+      const currentModelId = markdownModel?.model ?? String(session?.model ?? '')
+      const currentProviderId = markdownModel?.provider ?? ''
+      const currentModelEntry = (() => {
+        for (const group of modelDirectory) {
+          if (markdownModel !== null && group.id !== currentProviderId) continue
+          const hit = (group.models ?? []).find((m) => m.id === currentModelId)
+          if (hit !== undefined) return { group, model: hit }
+        }
+        return null
       })()
+      const modelDisplayName = currentModelEntry?.model?.name ?? currentModelId
+      const efforts = Array.isArray(currentModelEntry?.model?.reasoning) ? currentModelEntry.model.reasoning.efforts : []
+      const currentEffortId = markdownModel?.reasoningEffort ?? currentModelEntry?.model?.reasoning?.defaultEffort ?? ''
+      const currentEffortName = efforts.find((e) => e.id === currentEffortId)?.name ?? currentEffortId
+      const permissionOptions = Array.isArray(session?.permissionOptions) ? session.permissionOptions : []
+      const currentPermission = session?.permissions?.currentValue ?? ''
+      // Built-in presets carry product labels in the desktop UI even when the
+      // host catalog reports their machine key as the display name. Custom
+      // presets configured by the user keep the host's own name / description.
+      const PERMISSION_FIXED = {
+        'read-only': { label: '仅可查看', description: '只能读取工作区内容；任何写入或命令执行都需要批准。' },
+        'workspace-write': { label: '工作区内修改', description: '可在工作区及允许的临时目录内写入；超出范围的操作需要批准。' },
+        'danger-full-access': { label: '完全权限', description: '不设沙箱，也不弹出批准提示，可直接执行敏感操作。' },
+        auto: { label: '自动审查', description: '无沙箱运行；每次工具调用前由同一模型进行实验性审查。' },
+        custom: { label: '自定义', description: '当前沙箱与批准策略组合不属于任何预设。' },
+      }
+      const permissionLabelOf = (option) => {
+        const fixed = PERMISSION_FIXED[option?.value]
+        if (fixed === undefined) return option?.name ?? option?.value ?? ''
+        const name = typeof option?.name === 'string' ? option.name : ''
+        if (name === '' || name === option.value || name === 'Read Only' || name === 'Workspace Write' || name === 'Full access' || name === 'Auto review') return fixed.label
+        return name
+      }
+      const permissionDescriptionOf = (option) => {
+        const fixed = PERMISSION_FIXED[option?.value]
+        const raw = typeof option?.description === 'string' ? option.description : ''
+        if (fixed !== undefined && (raw === '' || /^[\x00-\x7F]*$/.test(raw))) return fixed.description
+        return raw
+      }
+      const permissionDisplayName = (() => {
+        if (currentPermission === '') return ''
+        const fromCatalog = permissionOptions.find((o) => o.value === currentPermission)
+        return permissionLabelOf(fromCatalog ?? { value: currentPermission, name: '' })
+      })()
+      const permissionRisk = (value) => value === 'danger-full-access' || value === 'auto'
+      const permissionFromCatalog = (value) => permissionOptions.find((o) => o.value === value) ?? null
+
+      const composerCard = h(RemoteComposer, {
+        session, target, running, queue, sending, draft, setDraft, send,
+        modelDisplayName, modelDirectory, currentModelId, currentProviderId, currentEffortId, currentEffortName, efforts,
+        permissionOptions, currentPermission, permissionDisplayName, permissionRisk, permissionFromCatalog,
+        onError: (message) => setError(message),
+        reload: () => void load(false),
+      })
 
       return h('div', {
         'data-dsb-remote-overlay': 'true',

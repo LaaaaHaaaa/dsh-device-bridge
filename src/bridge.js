@@ -1601,7 +1601,13 @@ export class DeviceBridge {
       case 'sessions.events':
         return this.sessionEvents(params.sessionId, params.maxMessages)
       case 'sessions.prompt':
-        return this.sessionPrompt(params.sessionId, params.text, params.mode)
+        return this.sessionPrompt(params.sessionId, params.text, params.mode, params.modelSelection)
+      case 'sessions.model':
+        return this.sessionModels(params.sessionId, params.provider, params.model, params.reasoningEffort)
+      case 'sessions.permission':
+        return this.sessionPermission(params.sessionId, params.preset)
+      case 'sessions.stop':
+        return this.sessionStop(params.sessionId)
       case 'sessions.create':
         return this.sessionCreate(params)
       case 'sessions.rename':
@@ -1930,6 +1936,14 @@ export class DeviceBridge {
     const t5 = Date.now()
     const turns = extractTurnSpans(snapshot.events)
     const model = extractLastModel(snapshot.events)
+    // Live composer facts from Session projections (model + reasoning effort,
+    // current permission preset and its catalog). Absent on hosts that do not
+    // publish them; the composer then falls back to plain text.
+    let composer = null
+    try {
+      const state = await this.sessionComposerState(sessionId, { withOptions: true, timeoutMs: 4000 })
+      if (state !== null) composer = state
+    } catch { composer = null }
     this.lastSessionTiming = {
       at: Date.now(), sessionId,
       read: t1 - t0, messages: t2 - t1, extract: t3 - t2, state: t4 - t3, title: t5 - t4, total: t5 - t0,
@@ -1942,12 +1956,181 @@ export class DeviceBridge {
       items: richItems,
       turns,
       model,
+      ...(composer !== null && composer.model !== null ? { modelSelection: composer.model } : {}),
+      ...(composer !== null && composer.permissions !== null ? { permissions: composer.permissions } : {}),
+      ...(composer !== null && composer.permissionOptions !== null ? { permissionOptions: composer.permissionOptions } : {}),
+      ...(composer !== null && composer.permissionDefault != null ? { permissionDefault: composer.permissionDefault } : {}),
+      ...(composer !== null && Array.isArray(composer.modelGroups) ? { modelGroups: composer.modelGroups } : {}),
+      ...(composer !== null && composer.defaultModel != null ? { defaultModel: composer.defaultModel } : {}),
       truncated: messages.length > sliced.length,
       state,
     }
   }
 
-  async sessionPrompt(sessionId, text, mode = 'queue') {
+  /**
+   * Optional host surfaces for the composer's model / permission controls.
+   * Every lookup is late-bound: a profile without the corresponding plugin
+   * simply returns null instead of taking the remote view down with it.
+   */
+  hostService(name) {
+    try { return this.ctx.get?.(name) ?? null } catch { return null }
+  }
+
+  /** Normalize the live model catalog into the shape the composer renders. */
+  async modelCatalog(sessionId, override) {
+    const modelController = this.hostService('modelController')
+    if (modelController === undefined || modelController === null || typeof modelController.catalog !== 'function') return null
+    let catalog
+    try { catalog = await modelController.catalog() } catch { return null }
+    if (!catalog || !Array.isArray(catalog.groups)) return null
+    const groups = catalog.groups
+      .filter((group) => group && typeof group.id === 'string' && Array.isArray(group.models))
+      .map((group) => ({
+        id: group.id,
+        name: typeof group.name === 'string' ? group.name : group.id,
+        models: group.models
+          .filter((model) => model && typeof model.id === 'string')
+          .map((model) => ({
+            id: model.id,
+            name: typeof model.name === 'string' && model.name !== '' ? model.name : model.id,
+            ...(typeof model.description === 'string' ? { description: model.description } : {}),
+            ...(model.badge && typeof model.badge === 'object'
+              ? { badge: { ...(typeof model.badge.text === 'string' ? { text: model.badge.text } : {}), ...(typeof model.badge.tone === 'string' ? { tone: model.badge.tone } : {}) } }
+              : {}),
+            ...(model.reasoning && typeof model.reasoning === 'object' && Array.isArray(model.reasoning.efforts)
+              ? { reasoning: {
+                efforts: model.reasoning.efforts
+                  .filter((effort) => effort && typeof effort.id === 'string')
+                  .map((effort) => ({ id: effort.id, name: typeof effort.name === 'string' && effort.name !== '' ? effort.name : effort.id, ...(typeof effort.description === 'string' ? { description: effort.description } : {}) })),
+                ...(typeof model.reasoning.defaultEffort === 'string' ? { defaultEffort: model.reasoning.defaultEffort } : {}),
+              } }
+              : {}),
+          })),
+      }))
+      .filter((group) => group.models.length > 0)
+    const defaultModel = catalog.default && typeof catalog.default.provider === 'string' && typeof catalog.default.model === 'string'
+      ? { provider: catalog.default.provider, model: catalog.default.model, ...(typeof catalog.default.reasoningEffort === 'string' ? { reasoningEffort: catalog.default.reasoningEffort } : {}) }
+      : null
+    if (override !== undefined && override !== null) return { groups, defaultModel, current: null }
+    const session = await this.sessionComposerState(sessionId)
+    return { groups, defaultModel, current: session?.model ?? null, permissions: session?.permissions ?? null, permissionOptions: session?.permissionOptions ?? null }
+  }
+
+  /**
+   * Current session's composer facts: model selection + permission preset.
+   * Both ride on Session projections, so a cold session is read without
+   * starting a turn. Returns null when this host publishes no such projections.
+   */
+  async sessionComposerState(sessionId, options = {}) {
+    const result = { model: null, permissions: null, permissionOptions: null }
+    let projection
+    try {
+      const value = await this.ctx.sessionController.projections({ sessionId }, AbortSignal.timeout(options.timeoutMs ?? 6000))
+      if (value && value.values && typeof value.values === 'object') projection = value.values
+    } catch { return options.withOptions === true ? result : null }
+    if (projection === undefined) return options.withOptions === true ? result : null
+    const selection = projection.modelSelection
+    if (selection && typeof selection === 'object') {
+      const pick = (sel) => (sel && typeof sel.provider === 'string' && typeof sel.model === 'string'
+        ? { provider: sel.provider, model: sel.model, ...(typeof sel.reasoningEffort === 'string' ? { reasoningEffort: sel.reasoningEffort } : {}) }
+        : null)
+      result.model = pick(selection.next) ?? pick(selection.lastUsed)
+    }
+    const permissions = projection.permissions
+    if (permissions && typeof permissions === 'object' && typeof permissions.currentValue === 'string') {
+      result.permissions = { currentValue: permissions.currentValue }
+    }
+    if (options.withOptions === true) {
+      const service = this.hostService('permissionPresets')
+      if (service !== null && typeof service.catalog === 'function') {
+        try {
+          const catalog = service.catalog()
+          if (catalog && Array.isArray(catalog.options)) {
+            result.permissionOptions = catalog.options
+              .filter((option) => option && typeof option.value === 'string')
+              .map((option) => ({
+                value: option.value,
+                name: typeof option.name === 'string' && option.name !== '' ? option.name : option.value,
+                ...(typeof option.description === 'string' ? { description: option.description } : {}),
+              }))
+            result.permissionDefault = typeof catalog.defaultPreset === 'string' ? catalog.defaultPreset : null
+          }
+        } catch { /* catalog unavailable: the chip simply stays hidden */ }
+      }
+      // Model directory for the composer's model menu (provider groups + efforts).
+      try {
+        const catalog = await this.modelCatalog(sessionId, { model: null })
+        if (catalog !== null) {
+          result.modelGroups = catalog.groups
+          if (catalog.defaultModel !== null) result.defaultModel = catalog.defaultModel
+        }
+      } catch { /* the chip still shows the plain model label */ }
+    }
+    return result
+  }
+
+  /**
+   * Switch the model (and optional reasoning effort) of the current session.
+   * Host `session.selectModel` is the documented path — the same call the
+   * native composer's model seat makes. It also updates the deployment
+   * default in the background; the status line next to the chip says so.
+   */
+  async sessionModels(sessionId, provider, model, reasoningEffort) {
+    const controller = this.ctx.sessionController
+    if (controller === undefined || typeof controller.selectModel !== 'function') {
+      return { ok: false, error: '当前宿主不支持切换模型' }
+    }
+    const request = { sessionId, provider: String(provider ?? ''), model: String(model ?? '') }
+    if (typeof reasoningEffort === 'string' && reasoningEffort !== '') request.reasoningEffort = reasoningEffort
+    try {
+      const value = await controller.selectModel(request, AbortSignal.timeout(12_000))
+      return { ok: true, selected: value?.selected ?? { provider: request.provider, model: request.model, ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}) } }
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) }
+    }
+  }
+
+  /**
+   * Switch the permission preset of one live session. The host's own
+   * `/permission <preset>` command is the single write path the desktop
+   * picker uses, so risk gates / projection pushes / policy notices stay
+   * identical. Returns { ok, error } instead of throwing so the caller can
+   * show the host's refusal reason verbatim.
+   */
+  async sessionPermission(sessionId, preset) {
+    const name = String(preset ?? '').trim()
+    if (name === '') return { ok: false, error: '需要预设名称' }
+    const controller = this.ctx.sessionController
+    if (controller === undefined || typeof controller.resolveAgent !== 'function') {
+      return { ok: false, error: '当前宿主不支持切换权限预设' }
+    }
+    const resolved = await controller.resolveAgent(sessionId)
+    if (!resolved || resolved.agent === undefined) {
+      return { ok: false, error: resolved?.error?.message ?? '会话未就绪' }
+    }
+    const commands = this.hostService('commands')
+    if (commands === null || typeof commands.execute !== 'function') {
+      return { ok: false, error: '当前宿主没有命令注册表，无法切换权限预设' }
+    }
+    const execution = await commands.execute(resolved.agent, `/permission ${name}`, [], AbortSignal.timeout(12_000))
+    if (execution === undefined) return { ok: false, error: '当前宿主没有 /permission 命令' }
+    const kind = execution.result?.kind
+    if (kind !== 'success') return { ok: false, error: execution.result?.text ?? '权限预设切换失败' }
+    const state = await this.sessionComposerState(sessionId)
+    return { ok: true, preset: state?.permissions?.currentValue ?? name }
+  }
+
+  /** Cancel the active turn of one session (native blue button → stop square). */
+  async sessionStop(sessionId) {
+    await this.ctx.sessionController.cancel({ sessionId }, AbortSignal.timeout(10_000))
+    return { accepted: true }
+  }
+
+  async sessionPrompt(sessionId, text, mode = 'queue', modelSelection) {
+    if (modelSelection && typeof modelSelection.provider === 'string' && typeof modelSelection.model === 'string') {
+      const applied = await this.sessionModels(sessionId, modelSelection.provider, modelSelection.model, modelSelection.reasoningEffort)
+      if (applied.ok !== true) throw new Error(applied.error ?? '模型切换失败')
+    }
     const content = [{ type: 'text', text: String(text ?? '') }]
     await this.ctx.sessionController.prompt({
       requestId: `device-bridge-${randomUUID()}`,
@@ -1958,12 +2141,20 @@ export class DeviceBridge {
     return { accepted: true }
   }
 
-  async sessionCreate({ workspaceId, cwd, text, agentPreset } = {}) {
+  async sessionCreate({ workspaceId, cwd, text, agentPreset, modelSelection, permission } = {}) {
     const created = await this.ctx.sessionController.create({
       ...(workspaceId === undefined || workspaceId === null ? {} : { workspaceId }),
       ...(cwd === undefined || cwd === null || cwd === '' ? {} : { cwd }),
       ...(agentPreset === undefined || agentPreset === null ? {} : { agentPreset }),
     })
+    // Before the first prompt so the opening turn already uses the picked
+    // model / permission preset (the desktop seat behaves the same way).
+    if (modelSelection && typeof modelSelection.provider === 'string' && typeof modelSelection.model === 'string') {
+      try { await this.sessionModels(created.sessionId, modelSelection.provider, modelSelection.model, modelSelection.reasoningEffort) } catch { /* keep creating */ }
+    }
+    if (typeof permission === 'string' && permission !== '') {
+      try { await this.sessionPermission(created.sessionId, permission) } catch { /* keep creating */ }
+    }
     if (typeof text === 'string' && text.trim() !== '') {
       await this.sessionPrompt(created.sessionId, text, 'queue')
     }

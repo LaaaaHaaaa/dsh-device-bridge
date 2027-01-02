@@ -278,25 +278,60 @@ export function registerRoutes(ctx, bridge, logger = console) {
         const body = await readJson(req)
         const peer = String(body.peer ?? 'local')
         if (peer === 'local') {
-          return bridge.sessionPrompt(String(body.sessionId ?? ''), String(body.text ?? ''), body.mode)
+          return bridge.sessionPrompt(String(body.sessionId ?? ''), String(body.text ?? ''), body.mode, body.modelSelection)
         }
         return bridge.call(peer, 'sessions.prompt', {
           sessionId: body.sessionId,
           text: body.text,
           mode: body.mode,
+          modelSelection: body.modelSelection,
         }, 30_000)
+      }
+
+      if (req.method === 'POST' && path === 'session/model') {
+        const body = await readJson(req)
+        const peer = String(body.peer ?? 'local')
+        if (peer === 'local') {
+          return bridge.sessionModels(String(body.sessionId ?? ''), body.provider, body.model, body.reasoningEffort)
+        }
+        return bridge.call(peer, 'sessions.model', {
+          sessionId: body.sessionId,
+          provider: body.provider,
+          model: body.model,
+          reasoningEffort: body.reasoningEffort,
+        }, 30_000)
+      }
+
+      if (req.method === 'POST' && path === 'session/permission') {
+        const body = await readJson(req)
+        const peer = String(body.peer ?? 'local')
+        if (peer === 'local') {
+          return bridge.sessionPermission(String(body.sessionId ?? ''), body.preset)
+        }
+        return bridge.call(peer, 'sessions.permission', { sessionId: body.sessionId, preset: body.preset }, 30_000)
+      }
+
+      if (req.method === 'POST' && path === 'session/stop') {
+        const body = await readJson(req)
+        const peer = String(body.peer ?? 'local')
+        if (peer === 'local') {
+          return bridge.sessionStop(String(body.sessionId ?? ''))
+        }
+        return bridge.call(peer, 'sessions.stop', { sessionId: body.sessionId }, 20_000)
       }
 
       if (req.method === 'POST' && path === 'session/create') {
         const body = await readJson(req)
         const peer = String(body.peer ?? 'local')
         if (peer === 'local') {
-          return bridge.sessionCreate({ workspaceId: body.workspaceId, cwd: body.cwd, text: body.text })
+          return bridge.sessionCreate({ workspaceId: body.workspaceId, cwd: body.cwd, text: body.text, modelSelection: body.modelSelection, permission: body.permission })
         }
         return bridge.call(peer, 'sessions.create', {
           workspaceId: body.workspaceId,
           cwd: body.cwd,
           text: body.text,
+          modelSelection: body.modelSelection,
+          permission: body.permission,
         }, 60_000)
       }
 
