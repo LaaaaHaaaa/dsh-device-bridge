@@ -6,16 +6,24 @@
  * The page is the remote DSH's full Web shell — every native plugin, the
  * native conversation view, model/permission menus, session panel, etc.
  *
- * Cookie isolation
- *   The proxy URL uses the hostname `localhost` while the local DSH runs on
- *   `127.0.0.1`. Browsers keep cookie jars per hostname, so the remote host's
- *   DSH auth cookie can never collide with (or be sent to) this computer's
- *   DSH. Upstream requests are made as if they came from the peer's own
- *   loopback web origin: Host / Origin / Referer are rewritten to the remote
- *   origin that `web.native` reported.
+ * Cookie isolation (same-site iframe)
+ *   The iframe must share the top page's site or the DSH auth cookie —
+ *   `SameSite=Strict` — is never sent in the third-party iframe context
+ *   (the page then stays blank: 401 after its `/` load). Top DSH pages live
+ *   at `http://127.0.0.1:3080`, so the proxy is `http://127.0.0.1:<proxyPort>`
+ *   (same scheme + host → same-site; only the port differs).
+ *   Cookie names are namespaced in both directions instead: upstream
+ *   Set-Cookie names get the `dsb~` prefix, and only `dsb~`-prefixed browser
+ *   cookies are forwarded upstream with the prefix removed. This keeps the
+ *   remote DSH login cookie from colliding with (or replacing) this computer's
+ *   own DSH auth cookie, which shares the same host and the same
+ *   authority-hash cookie name (`sha256('127.0.0.1:3080')`).
+ *   Upstream requests are made as if they came from the peer's own loopback
+ *   web origin: Host / Origin / Referer are rewritten to the remote origin
+ *   that `web.native` reported.
  *
  * Two listeners:
- *   • proxy  (http://localhost:<proxyPort>) → the browser-facing origin;
+ *   • proxy  (http://127.0.0.1:<proxyPort>) → the browser-facing origin;
  *   • tunnel (127.0.0.1:<tunnelPort>) → every accepted TCP connection is
  *     relayed byte-for-byte to the peer's 127.0.0.1:<remote web port> through
  *     P2PManager.openTunnel(); Node's http client then speaks HTTP over it.
@@ -42,6 +50,34 @@ const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade',
 ])
+
+/** Namespace for the remote DSH's cookies inside this browser's 127.0.0.1 jar. */
+const REMOTE_COOKIE_PREFIX = 'dsb~'
+
+/** `name=value; attrs` → `dsb~name=value; attrs` (the cookie's attributes are untouched). */
+function namespaceSetCookie(value) {
+  const text = String(value)
+  const at = text.indexOf('=')
+  if (at <= 0 || text.startsWith(REMOTE_COOKIE_PREFIX)) return text
+  return REMOTE_COOKIE_PREFIX + text
+}
+
+/**
+ * Forward only our namespaced remote cookies, restoring their original names.
+ * The browser also sends this computer's own DSH cookie to the proxy (same
+ * host); it must never reach the peer's DSH, whose authority hash would make
+ * it a conflicting same-name credential.
+ */
+function upstreamCookieHeader(header) {
+  if (typeof header !== 'string' || header === '') return ''
+  const out = []
+  for (const pair of header.split(';')) {
+    const trimmed = pair.trim()
+    if (!trimmed.startsWith(REMOTE_COOKIE_PREFIX)) continue
+    out.push(trimmed.slice(REMOTE_COOKIE_PREFIX.length))
+  }
+  return out.join('; ')
+}
 
 function pickPort(server, startPort) {
   return new Promise((resolve, reject) => {
@@ -102,7 +138,7 @@ export class NativeWebProxy {
   }
 
   get publicOrigin() {
-    return `http://localhost:${this.proxyPort}`
+    return `http://127.0.0.1:${this.proxyPort}`
   }
 
   async start() {
@@ -166,9 +202,11 @@ export class NativeWebProxy {
     const headers = {}
     for (const [key, value] of Object.entries(source)) {
       if (value === undefined) continue
-      if (key === 'host' || key === 'origin' || key === 'referer' || key === 'accept-encoding') continue
+      if (key === 'host' || key === 'origin' || key === 'referer' || key === 'accept-encoding' || key === 'cookie') continue
       headers[key] = value
     }
+    const cookie = upstreamCookieHeader(source.cookie)
+    if (cookie !== '') headers.cookie = cookie
     headers.host = target.authority
     if (typeof source.origin === 'string' && source.origin !== '') headers.origin = target.origin
     if (typeof source.referer === 'string' && source.referer !== '') {
@@ -230,6 +268,11 @@ export class NativeWebProxy {
       if (value === undefined || HOP_BY_HOP.has(key)) continue
       headers[key] = value
     }
+    if (Array.isArray(headers['set-cookie'])) {
+      headers['set-cookie'] = headers['set-cookie'].map(namespaceSetCookie)
+    } else if (typeof headers['set-cookie'] === 'string') {
+      headers['set-cookie'] = namespaceSetCookie(headers['set-cookie'])
+    }
     const status = incoming.statusCode ?? 502
 
     // DSH answers the token login at `/` with `302 Location: ./` and a
@@ -238,7 +281,7 @@ export class NativeWebProxy {
     if (sessionId !== '' && status >= 300 && status < 400 && typeof headers.location === 'string' && headers.location !== '') {
       try {
         const absolute = new URL(headers.location, this.publicOrigin)
-        if (absolute.hostname === 'localhost' && absolute.port === String(this.proxyPort)) {
+        if (absolute.host === new URL(this.publicOrigin).host) {
           absolute.searchParams.set(SESSION_MARKER, sessionId)
           headers.location = absolute.pathname + absolute.search
         }

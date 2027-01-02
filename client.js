@@ -3881,7 +3881,21 @@ window.__ModuleLoader__.load({
         try {
           const result = await api('web/native', { peer: target.peer, sessionId: target.id }, 30_000)
           if (keyRef.current !== key) return
-          setNativeUrl(String(result.url ?? ''))
+          // The iframe must be same-site with THIS page or the DSH auth cookie
+          // (SameSite=Strict) is not sent in the third-party iframe context and
+          // the page stays blank after its 401. Proxy answers on 127.0.0.1;
+          // follow the hostname this page itself was opened with (localhost /
+          // 127.0.0.1) — only the port differs.
+          let nativeHref = String(result.url ?? '')
+          try {
+            const probe = new URL(nativeHref)
+            const pageHost = window.location.hostname
+            if ((pageHost === 'localhost' || pageHost === '127.0.0.1') && probe.hostname !== pageHost) {
+              probe.hostname = pageHost
+              nativeHref = probe.href
+            }
+          } catch { /* keep the returned URL */ }
+          setNativeUrl(nativeHref)
         } catch (failure) {
           if (keyRef.current !== key) return
           setNativeError(String(failure?.message ?? failure))
