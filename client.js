@@ -2005,23 +2005,32 @@ window.__ModuleLoader__.load({
         const isLocalSession = group.peer === 'local'
           || (status?.device?.id !== undefined && group.device?.id === status.device.id)
         if (isLocalSession) {
-          // Local pick: hand the highlight to the main view's retained id. If the
-          // open is ignored (e.g. the session is not openable) fall back to the
-          // explicit pick so the click still shows where the user went.
+          // Local pick: close the remote overlay, then ask the native workspace
+          // navigation to retain this session in the main view. The method MUST
+          // be called as a member expression (`uiWorkspace.openSession(id)`): a
+          // detached `const open = uiWorkspace.openSession; open(id)` loses the
+          // receiver and `this` is undefined inside the native navigation class
+          // — every click then threw and no conversation could be switched.
           bridgeUi.closeRemoteSession()
-          const open = pluginCtx?.uiWorkspace?.openSession
-          let opened = true
+          // Also clear any lingering remote selection state on the controller so
+          // a previously opened remote row can never win the focus again.
+          pluginCtx?.layout?.selectPanel?.(null)
+          // Arm the clicked local id as the fallback highlight immediately; it
+          // stays only until the native store echoes the new retained id, at
+          // which point localFocusKey follows currentSessionId, so at most one
+          // row is ever lit.
+          setSelectedKey(`local:${session.id}`)
           try {
-            const result = open?.(session.id)
-            if (result !== undefined && result !== null && typeof result.then === 'function') {
-              result.then((value) => { if (value === false) setSelectedKey(`local:${session.id}`) }, () => setSelectedKey(`local:${session.id}`))
-            } else if (result === false) opened = false
-          } catch { opened = false }
-          // Arm the clicked local id as the fallback highlight and drop any remote
-          // focus. It only matters until the native store echoes the retained id
-          // (localFocusKey prefers currentSessionId once it is non-empty, so at
-          // most one row is ever lit).
-          setSelectedKey(opened ? `local:${session.id}` : `local:${session.id}`)
+            const uiWorkspace = pluginCtx?.uiWorkspace
+            if (uiWorkspace !== undefined && typeof uiWorkspace.openSession === 'function') {
+              const result = uiWorkspace.openSession(session.id)
+              if (result !== undefined && result !== null && typeof result.then === 'function') {
+                result.catch(() => { setSelectedKey(`local:${session.id}`) })
+              }
+            }
+          } catch (error) {
+            console.error('[dsh-device-bridge] uiWorkspace.openSession failed:', error)
+          }
           return
         }
         const peerId = group.peer
