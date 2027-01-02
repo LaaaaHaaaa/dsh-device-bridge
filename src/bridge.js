@@ -195,7 +195,11 @@ function extractRichSessionItems(events, limit = 160) {
       const cleaned = stripInjectedContext(rawText)
       const images = Array.isArray(msg.content) ? msg.content.filter((c) => c?.type === 'image').length : 0
       if (cleaned === '' && images === 0) continue
-      if (srcKind !== undefined && srcKind !== 'user' && cleaned === '') continue
+      // Only genuine human input belongs in the conversation transcript. Harness-injected
+      // 'user' events (skill-autoroute notices, engram context, agent instructions, runtime
+      // context, job notifications ...) carry a non-'user' source.kind and are skipped.
+      if (srcKind !== undefined && srcKind !== 'user') continue
+      if (cleaned.startsWith('[skill-autoroute]') || cleaned.startsWith('Local learned pointers')) continue
       items.push({ id: ev.seq, kind: 'user', role: 'user', text: cleaned, images, time: ev.time })
     } else if (t === 'assistant/message') {
       const msg = d.message ?? d
