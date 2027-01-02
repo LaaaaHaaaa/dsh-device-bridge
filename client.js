@@ -4101,8 +4101,33 @@ window.__ModuleLoader__.load({
         },
         onClick: (e) => e.stopPropagation(),
       },
+        // Native page mode: the native page brings its own session title and
+        // tab row, so our overlay header (title + 对话/原生页面 tabs) would be
+        // a second duplicate header. Show only a slim utility strip instead.
+        nativeView
+          ? h('div', {
+            'data-dsb-native-chrome': '',
+            style: {
+              flex: 'none', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4,
+              padding: '2px 8px', boxSizing: 'border-box',
+              borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
+              background: 'var(--dsw-alias-bg-base, #fff)', minHeight: 26,
+            },
+          },
+            h('span', { style: { marginRight: 'auto', paddingLeft: 8, fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary))' } }, `远端 · ${target.peerName} 的原生页面`),
+            h('button', {
+              type: 'button', title: '切换到仿写对话视图', onClick: () => setNativeView(false),
+              style: { height: 22, padding: '0 8px', border: 'none', borderRadius: 6, background: 'transparent', color: 'var(--dsw-alias-label-secondary)', fontSize: 11.5, cursor: 'pointer' },
+            }, '仿写对话'),
+            h('button', {
+              type: 'button', title: '退出远端会话', onClick: () => bridgeUi.closeRemoteSession(),
+              style: { height: 22, padding: '0 8px', border: 'none', borderRadius: 6, background: 'transparent', color: 'var(--dsw-alias-label-secondary)', fontSize: 11.5, cursor: 'pointer' },
+            }, '退出'),
+          )
+          : null,
+
         // Native session header: title row + 「对话」 tab.
-        h('header', {
+        nativeView ? null : h('header', {
           style: {
             flex: 'none', display: 'flex', flexDirection: 'column', boxSizing: 'border-box',
             padding: '10px 28px 0 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)', minHeight: 76,

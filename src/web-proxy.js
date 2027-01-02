@@ -124,6 +124,34 @@ export function injectSessionPick(html, sessionId) {
   return at === -1 ? script + html : html.slice(0, at) + script + html.slice(at)
 }
 
+/**
+ * The native page is embedded in a host page that already draws the DSH app
+ * sidebar (its own workspace + device list). Hide the duplicate sidebar inside
+ * the iframe and let the conversation take the full width.
+ *
+ * Both 0.3.0 and 0.4.0 use the same CSS-module layout hashes
+ * (`*_frame`, `*_sidebarCol`, `*_handle`); the frame is a grid whose first
+ * column is the sidebar track, so the override zeroes that track too.
+ */
+const NATIVE_EMBED_STYLE = [
+  '<style id="dsb-native-embed-style">',
+  '[class*="_frame"]{grid-template-columns:0px minmax(0,1fr) 0px !important;}',
+  '[class*="_frame"]>[class*="_sidebarCol"]{display:none !important;}',
+  '[class*="_frame"]>[class*="_handle"]{display:none !important;}',
+  '</style>',
+].join('')
+
+/** Add the embed chrome style (always) and the session deep-link seed (when known). */
+export function injectNativePage(html, sessionId) {
+  let out = html
+  if (!out.includes('dsb-native-embed-style')) {
+    const at = out.search(/<script\b/i)
+    out = at === -1 ? NATIVE_EMBED_STYLE + out : out.slice(0, at) + NATIVE_EMBED_STYLE + out.slice(at)
+  }
+  if (sessionId !== '') out = injectSessionPick(out, sessionId)
+  return out
+}
+
 export class NativeWebProxy {
   constructor({ bridge, logger = console }) {
     this.bridge = bridge
@@ -289,13 +317,13 @@ export class NativeWebProxy {
     }
 
     const contentType = String(headers['content-type'] ?? '').toLowerCase()
-    if (sessionId !== '' && contentType.startsWith('text/html')) {
+    if (contentType.startsWith('text/html')) {
       const chunks = []
       incoming.on('data', (chunk) => chunks.push(chunk))
       incoming.on('end', () => {
         try {
           const html = Buffer.concat(chunks).toString('utf8')
-          const body = Buffer.from(injectSessionPick(html, sessionId), 'utf8')
+          const body = Buffer.from(injectNativePage(html, sessionId), 'utf8')
           headers['content-length'] = String(body.length)
           delete headers['content-encoding']
           res.writeHead(status, incoming.statusMessage ?? undefined, headers)
