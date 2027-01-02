@@ -340,6 +340,8 @@ export class DeviceBridge {
       methods: {},
     }
     this.lastOutboxPush = new Map() // targetPeerId -> last direct attempt timestamp
+    this.peerActiveTransport = new Map() // peerId -> last badge transport (for change log)
+    this.transportLog = []
     this.seenEnvelopes = new Map()
     this.pendingPairPolls = new Map()
     /** peerId -> Map<envelope id, receivedAt> for replay rejection. */
@@ -494,6 +496,16 @@ export class DeviceBridge {
     ])]
   }
 
+  /** Remember the transport the badge shows, and log every change (diagnostics). */
+  #noteTransport(peerId, transport) {
+    const prev = this.peerActiveTransport.get(peerId)
+    if (prev === transport) return
+    this.peerActiveTransport.set(peerId, transport)
+    if (this.transportLog === undefined) this.transportLog = []
+    this.transportLog.unshift({ at: Date.now(), peerId, from: prev ?? null, to: transport })
+    if (this.transportLog.length > 80) this.transportLog.length = 80
+  }
+
   status() {
     const now = Date.now()
     return {
@@ -518,6 +530,7 @@ export class DeviceBridge {
           if ((peer.addresses ?? []).some((a) => /^https?:\/\/100\./.test(String(a)))) activeTransport = 'tailscale'
           else activeTransport = 'direct'
         }
+        this.#noteTransport(peer.id, online ? activeTransport : 'offline')
         return {
           id: peer.id,
           name: peer.name,
@@ -532,6 +545,8 @@ export class DeviceBridge {
           activeTransport: online ? activeTransport : 'offline',
           latencyMs: peer.latencyMs ?? null,
           p2p: this.p2p.state(peer.id),
+          // Why is the transport what it is? (connectionState + last transition + drop count)
+          p2pDetail: typeof this.p2p.detail === 'function' ? this.p2p.detail(peer.id) : null,
         }
       }),
       settings: {
@@ -556,6 +571,7 @@ export class DeviceBridge {
       p2p: {
         available: this.p2p.available !== false,
         active: this.store.peers.filter((peer) => this.p2p.state(peer.id) === 'p2p').length,
+        drops: this.p2p.drops ?? {},
       },
       mailbox: {
         ...this.diag,
@@ -565,6 +581,9 @@ export class DeviceBridge {
       },
       provider: this.provider.snapshot(),
       sessionTiming: this.lastSessionTiming ?? null,
+      // Recent activeTransport changes, newest first — proves (or disproves)
+      // the P2P↔fallback flip after the fix.
+      transportLog: (this.transportLog ?? []).slice(0, 30),
     }
   }
 
@@ -1260,7 +1279,11 @@ export class DeviceBridge {
         this.pendingCalls.get(rpcId)?.reject(error)
       })
     })
-    this.store.touchPeer(peer.id, { transport: 'relay' })
+    // Only report the fallback transport when there is no healthy P2P channel:
+    // an individual request may have timed out past P2P (long RPC → 10s cap)
+    // while the channel is still open — flipping `transport` here made the
+    // badge hop between P2P and relay whenever one slow call finished.
+    if (!this.p2p.isOpen(peer.id)) this.store.touchPeer(peer.id, { transport: 'relay' })
     return result
   }
 
@@ -1430,7 +1453,7 @@ export class DeviceBridge {
             nonRetryable: true,
           })
         }
-        if (winner.address !== undefined) {
+        if (winner.address !== undefined && !this.p2p.isOpen(peer.id)) {
           this.store.touchPeer(peer.id, { transport: isProvider(winner.address) ? 'provider' : 'direct' })
         }
         this.#dropFromOutbox(peer.id, request.id)
@@ -1444,7 +1467,7 @@ export class DeviceBridge {
       const winner = await Promise.any([...httpPromises, cleanMailbox])
       this.#dropFromOutbox(peer.id, request.id)
       if (winner && typeof winner === 'object' && 'result' in winner && 'address' in winner) {
-        this.store.touchPeer(peer.id, { transport: isProvider(winner.address) ? 'provider' : 'direct' })
+        if (!this.p2p.isOpen(peer.id)) this.store.touchPeer(peer.id, { transport: isProvider(winner.address) ? 'provider' : 'direct' })
         return winner.result
       }
       return winner
@@ -1532,7 +1555,11 @@ export class DeviceBridge {
       this.diag.methods[m] = (this.diag.methods[m] ?? 0) + 1
       this.diag.lastInboundMethod = m
     }
-    this.store.touchPeer(peer.id, { transport })
+    // Inbound envelopes can arrive over several paths (direct HTTP, reverse
+    // mailbox, P2P). Never let a request that happened to take a fallback path
+    // overwrite the transport of a healthy, open P2P channel — that was the
+    // other half of the P2P↔fallback badge flicker.
+    this.store.touchPeer(peer.id, this.p2p.isOpen(peer.id) ? {} : { transport })
 
     if (body.kind === 'response') {
       const pending = this.pendingCalls.get(body.rpcId)

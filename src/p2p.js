@@ -14,6 +14,15 @@
 const P2P_CHANNEL = 'dsh-device-bridge'
 const ICE_TIMEOUT_MS = 1_000
 const OPEN_TIMEOUT_MS = 12_000
+/**
+ * WebRTC `connectionState: 'disconnected'` is a TRANSIENT state — ICE often
+ * comes back to `connected` on its own (and werift does exactly that) after a
+ * consent blip, a tailscale failover, or a short event-loop stall. Tearing the
+ * channel down on the first `disconnected` made the UI bounce between P2P and
+ * the fallback transport in a loop. Give ICE this grace window to recover;
+ * `failed` / `closed` / data-channel close still tear down immediately.
+ */
+const DISCONNECT_GRACE_MS = 15_000
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -38,6 +47,9 @@ export class P2PManager {
     this.connecting = new Map()
     this.available = null
     this.timer = null
+    /** peerId → { at, state, reason } last PC connection-state transition (diagnostics only). */
+    this.stateTransitions = new Map()
+    this.lastDropAt = 0
   }
 
   async load() {
@@ -202,20 +214,58 @@ export class P2PManager {
   }
 
   #wire(peerId, pc, channel) {
-    const entry = { pc, channel, pending: new Map() }
+    const previous = this.connections.get(peerId)
+    const entry = { pc, channel, pending: new Map(), closed: false, graceTimer: null, lastState: pc.connectionState }
     this.connections.set(peerId, entry)
-    const cleanup = () => {
-      if (this.connections.get(peerId) === entry) this.connections.delete(peerId)
-      if (this.states.get(peerId) === 'p2p') this.states.set(peerId, 'off')
+    // A fresh offer replaces the pairing's old connection. Retire the old one
+    // quietly (its late handlers must not clobber the new entry's state).
+    if (previous !== undefined && previous !== entry) this.#retire(previous)
+    const cleanup = (reason = 'closed') => {
+      if (entry.closed) return
+      entry.closed = true
+      if (entry.graceTimer !== null) { clearTimeout(entry.graceTimer); entry.graceTimer = null }
+      const wasCurrent = this.connections.get(peerId) === entry
+      if (wasCurrent) this.connections.delete(peerId)
+      if (wasCurrent && this.states.get(peerId) === 'p2p') this.states.set(peerId, 'off')
+      if (wasCurrent) {
+        this.lastDropAt = Date.now()
+        this.drops = this.drops ?? {}
+        this.drops[peerId] = (this.drops[peerId] ?? 0) + 1
+      }
       for (const reject of entry.pending.values()) reject(new Error('P2P connection closed'))
       entry.pending.clear()
     }
     pc.onconnectionstatechange = () => {
       const state = pc.connectionState
-      if (state === 'failed' || state === 'closed' || state === 'disconnected') cleanup()
+      if (entry.closed) return
+      entry.lastState = state
+      if (this.connections.get(peerId) === entry) {
+        // record the transition for diagnostics (status(): p2pDetail.lastState)
+        this.stateTransitions?.set(peerId, { at: Date.now(), state })
+      }
+      if (state === 'connected') {
+        // ICE recovered from a transient disconnected — cancel the pending tear-down.
+        if (entry.graceTimer !== null) { clearTimeout(entry.graceTimer); entry.graceTimer = null }
+        this.states.set(peerId, 'p2p')
+        this.store.touchPeer(peerId, { transport: 'p2p' })
+        return
+      }
+      if (state === 'failed' || state === 'closed') { cleanup(state); this.#closeQuietly(pc, channel); return }
+      if (state === 'disconnected') {
+        if (entry.graceTimer !== null) return
+        entry.graceTimer = setTimeout(() => {
+          entry.graceTimer = null
+          if (entry.closed) return
+          if (pc.connectionState === 'connected') return
+          // The link did not come back within the grace window: drop it.
+          cleanup('disconnected-timeout')
+          this.#closeQuietly(pc, channel)
+        }, DISCONNECT_GRACE_MS)
+        entry.graceTimer.unref?.()
+      }
     }
-    channel.onclose = cleanup
-    channel.onerror = cleanup
+    channel.onclose = () => cleanup('channel-close')
+    channel.onerror = () => cleanup('channel-error')
     channel.onmessage = async (event) => {
       let message
       try {
@@ -275,10 +325,38 @@ export class P2PManager {
     })
   }
 
+  /** Close one superseded/abandoned connection without touching the current state. */
+  #retire(entry) {
+    if (entry.closed) return
+    entry.closed = true
+    if (entry.graceTimer !== null) { clearTimeout(entry.graceTimer); entry.graceTimer = null }
+    for (const reject of entry.pending.values()) reject(new Error('P2P connection replaced'))
+    entry.pending.clear()
+    this.#closeQuietly(entry.pc, entry.channel)
+  }
+
+  #closeQuietly(pc, channel) {
+    try { channel?.close() } catch { /* already closed */ }
+    try { void pc?.close() } catch { /* already closed */ }
+  }
+
+  /** Diagnostic detail for status(): why is the transport what it is. */
+  detail(peerId) {
+    const entry = this.connections.get(peerId)
+    return {
+      state: this.state(peerId),
+      open: this.isOpen(peerId),
+      connectionState: entry?.pc?.connectionState ?? null,
+      lastState: this.stateTransitions?.get(peerId) ?? null,
+      drops: this.drops?.[peerId] ?? 0,
+    }
+  }
+
   close(peerId) {
     const entry = this.connections.get(peerId)
     // Always reset the state even if `connections` already lost its entry via
     // channel cleanup — otherwise the state stays stuck at 'p2p' forever.
+    if (entry !== undefined) { entry.closed = true; if (entry.graceTimer !== null) { clearTimeout(entry.graceTimer); entry.graceTimer = null } }
     this.connections.delete(peerId)
     try {
       entry?.channel.close()
