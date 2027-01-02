@@ -161,10 +161,16 @@ function briefToolLabel(name, argsRaw) {
     return s.length > n ? `${s.slice(0, n)}…` : s
   }
   const labelMap = {
-    bash: '运行命令', run_code: '运行命令', cua_run_code: '操作电脑', read: '读取文件', write: '写入文件', edit: '编辑文件', apply_patch: '修改补丁',
+    bash: '运行命令', pwsh: '运行命令', run_code: '运行命令', cua_run_code: '操作电脑', read: '读取文件', write: '写入文件', edit: '编辑文件', apply_patch: '修改补丁',
     glob: '查找文件', grep: '搜索代码', skill: '加载技能', todo_write: '更新任务清单', present: '交付文件', read_image: '读取图片',
     image_search: '搜索图片', generate_image: '生成图片', web_search: '搜索网页', web_fetch: '读取网页', research: '网页调研',
     subagent: '派生子代理', send_message: '发送消息', ask_user_question: '询问用户', cron: '定时任务',
+    plugin_manager: '管理插件', list_agents: '查看子智能体', subagent_fork: '派生子代理',
+    device_list: '查看设备', device_workspaces: '查看工作区', device_prompt: '给远端会话发消息',
+    device_handoff: '跨设备接力', device_memory_sync: '同步记忆', device_pull_workspace: '拉取工作区',
+    workspace_query: '查询工作区', workspace_catalog: '查看工作区目录',
+    engram_export: '导出记忆', engram_import: '导入记忆', engram_search: '检索记忆', engram_save: '保存记忆',
+    terminal_send: '终端输入', terminal_read: '读取终端输出', job_output: '读取任务输出',
   }
   const base = labelMap[name] ?? `工具 ${name}`
   const detail = args.command ?? args.path ?? args.file_path ?? args.pattern ?? args.query ?? args.name ?? args.description ?? args.url ?? args.workspace
