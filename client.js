@@ -3286,6 +3286,8 @@ window.__ModuleLoader__.load({
               CopyIcon === undefined ? null : h(CopyIcon, { size: 14 }),
               h('span', null, copied ? '已复制' : '复制')),
           ),
+          h('div', { style: { padding: '0 6px 2px 30px', fontSize: 12, lineHeight: '17px', color: 'var(--dsw-alias-label-tertiary)' } },
+            `远端目录 · ${target.peerName}`),
           running || queue.length > 0
             ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '4px 6px', minHeight: 24, fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' } },
               h('span', { style: { width: 6, height: 6, borderRadius: 999, background: running ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)' } }),
